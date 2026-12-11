@@ -170,7 +170,11 @@ def load(video, cfg, refresh=False):
 
 
 def index_videos(dirs):
-    """{正規化した動画名: パス}（サブフォルダも。*_labeled は元のコードの出力なので除く）"""
+    """
+    {正規化した動画名: パス}（サブフォルダも。*_labeled は元のコードの出力なので除く）
+    動画名は「ファイル名（拡張子なし）」と「フォルダからの相対パス（拡張子なし。例 が/が_1）」の両方で引けるようにする
+    （アノテーションの CSV にはサブフォルダ付きの名前で入っているものがあるため）
+    """
     out = {}
     for d in dirs:
         d = Path(d).expanduser()
@@ -178,5 +182,19 @@ def index_videos(dirs):
             continue
         for p in sorted(d.rglob('*')):
             if p.suffix.lower() in VIDEO_EXTS and not p.name.startswith('.') and '_labeled' not in p.stem:
+                out.setdefault(norm(p.relative_to(d).with_suffix('').as_posix()), p)
                 out.setdefault(norm(p.stem), p)
     return out
+
+
+def find_video(vids, name):
+    """ラベルの動画名 → パス。サブフォルダ付きの名前（が/が_1）は、相対パス → 後ろの部分 の順に探す"""
+    name = norm(name)
+    if name in vids:
+        return vids[name]
+    parts = name.split('/')
+    for k in range(1, len(parts)):
+        hit = vids.get('/'.join(parts[k:]))
+        if hit is not None:
+            return hit
+    return None

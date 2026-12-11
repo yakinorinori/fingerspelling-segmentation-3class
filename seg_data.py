@@ -64,7 +64,7 @@ def load_dataset(cfg, groups, refresh=False, log=print):
     vids = LM.index_videos(cfg['video_dirs'])
     items, missing = [], []
     for i, (name, lab) in enumerate(sorted(labels.items())):
-        path = vids.get(name)
+        path = LM.find_video(vids, name)
         if path is None:
             missing.append(name)
             continue
@@ -182,7 +182,7 @@ class FrameTransformer(nn.Module):
         self.inp = nn.Sequential(nn.Linear(in_dim, d), nn.LayerNorm(d))
         self.pos = PositionalEncoding(d)
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, drop, batch_first=True, norm_first=True)
-        self.enc = nn.TransformerEncoder(layer, layers)
+        self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.head = nn.Linear(d, n_classes)
 
     def forward(self, x, pad=None):          # x (B,T,D)、pad (B,T) True = 詰め物

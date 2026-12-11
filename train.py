@@ -6,7 +6,7 @@
 分け方: 動画をランダムに 学習 と 検証（--val、既定 2割）に分ける（人ごとの分け方は後で足す）。
         検証の損失が一番小さかったエポックのモデルを使う
 保存  : models/<条件>.pt（評価ツール・segment.py が使う）。長さの分布（文字区間の切り方）も学習データから求めて一緒に保存
-検証の動画での指標（results/<日時>/summary.csv）:
+検証の動画での指標（results/<日時>/summary.csv は平均と標準偏差、runs.csv は1回ずつ）:
   frame_acc / macro_f1 / f1_遷移・静止・動作   フレームごとの3クラス
   count_ok_hsmm / count_ok_argmax              文字区間の数がアノテーションと同じ動画の割合
                                                （長さの分布で切った場合 / 一番大きいクラスで切った場合）
@@ -16,6 +16,7 @@
   python train.py                       # すべての条件（conditions.py）
   python train.py --conditions c1,c3,c4  # 一部の条件
   python train.py --final               # 検証で決めたエポック数で、全データで学習し直して保存
+  python train.py --repeats 5           # 分け方を変えて5回（平均 ± 標準偏差。条件の差がばらつきより大きいか確かめる）
 """
 import argparse
 import json
@@ -78,6 +79,8 @@ def main():
     ap.add_argument('--epochs', type=int, default=60)
     ap.add_argument('--lr', type=float, default=3e-4)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--repeats', type=int, default=1,
+                    help='学習・検証の分け方を変えて何回くり返すか（平均とばらつきを出す。モデルは1回目のものを保存）')
     ap.add_argument('--final', action='store_true', help='検証で決めたエポック数で全データで学習し直して保存')
     ap.add_argument('--refresh', action='store_true', help='骨格と特徴量を計算し直す')
     args = ap.parse_args()
@@ -93,50 +96,64 @@ def main():
         raise SystemExit('ラベルのある動画が少なすぎます（annotation_csv と video_dirs を確かめてください）')
     print(f'動画 {len(items)} 本 / 単体認識モデルの窓 {cfg["char_window"]} フレーム（文字区間の長さの中央値）')
 
-    rng = np.random.default_rng(args.seed)
-    order = rng.permutation(len(items))
-    n_val = max(1, int(round(len(items) * args.val)))
-    va = [items[i] for i in order[:n_val]]
-    tr = [items[i] for i in order[n_val:]]
-    dur_tr = D.fit_durations([it['labels'] for it in tr])
-    print(f'学習 {len(tr)} 本 / 検証 {len(va)} 本\n')
-
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     out = config.RESULT_DIR / stamp
     out.mkdir(parents=True, exist_ok=True)
-    rows, per_video = [], []
-    for cond in conds:
-        title = C.CONDITIONS[cond]['title']
-        print(f'■ {title}（{cond}）')
-        t0 = time.time()
-        feat = Featurizer(C.CONDITIONS[cond]['groups']).fit(tr)
-        Xtr, Xva = [feat.transform(it) for it in tr], [feat.transform(it) for it in va]
-        net, best_ep = train_model(Xtr, [it['labels'] for it in tr], Xva, [it['labels'] for it in va],
-                                   epochs=args.epochs, lr=args.lr, seed=args.seed, log=print)
-        s, df = evaluate(va, [predict(net, x) for x in Xva], dur_tr)
-        r = {'condition': cond, 'title': title, 'dims': len(feat.names), 'best_epoch': best_ep, **s,
-             'sec': round(time.time() - t0, 1)}
-        rows.append(r)
-        df.insert(0, 'condition', cond)
-        per_video.append(df)
-        print('   ' + '  '.join(f'{k} {r[k]:.3f}' for k in SHOW))
-        dur, model_items = dur_tr, tr
-        if args.final:
-            feat = Featurizer(C.CONDITIONS[cond]['groups']).fit(items)
-            net, _ = train_model([feat.transform(it) for it in items], [it['labels'] for it in items],
-                                 epochs=best_ep, lr=args.lr, seed=args.seed)
-            dur, model_items = D.fit_durations([it['labels'] for it in items]), items
-        p = seg_model.save(cond, net, feat, dur, cfg, {'trained_at': stamp, 'videos': len(model_items),
-                                                       'val': {k: r[k] for k in SHOW}, 'title': title})
-        print(f'   保存: {p}\n')
+    rows, per_video, splits = [], [], []
+    n_val = max(1, int(round(len(items) * args.val)))
+    for rep in range(args.repeats):
+        seed = args.seed + rep
+        order = np.random.default_rng(seed).permutation(len(items))
+        va = [items[i] for i in order[:n_val]]
+        tr = [items[i] for i in order[n_val:]]
+        splits.append({'seed': seed, 'val': [it['name'] for it in va]})
+        dur_tr = D.fit_durations([it['labels'] for it in tr])
+        head = f'【{rep + 1}/{args.repeats} 回目（seed {seed}）】' if args.repeats > 1 else ''
+        print(f'{head}学習 {len(tr)} 本 / 検証 {len(va)} 本\n')
+        for cond in conds:
+            title = C.CONDITIONS[cond]['title']
+            print(f'■ {title}（{cond}）')
+            t0 = time.time()
+            feat = Featurizer(C.CONDITIONS[cond]['groups']).fit(tr)
+            Xtr, Xva = [feat.transform(it) for it in tr], [feat.transform(it) for it in va]
+            net, best_ep = train_model(Xtr, [it['labels'] for it in tr], Xva, [it['labels'] for it in va],
+                                       epochs=args.epochs, lr=args.lr, seed=seed, log=print)
+            sm, df = evaluate(va, [predict(net, x) for x in Xva], dur_tr)
+            r = {'repeat': rep + 1, 'seed': seed, 'condition': cond, 'title': title, 'dims': len(feat.names),
+                 'best_epoch': best_ep, **sm, 'sec': round(time.time() - t0, 1)}
+            rows.append(r)
+            df.insert(0, 'condition', cond)
+            df.insert(0, 'repeat', rep + 1)
+            per_video.append(df)
+            print('   ' + '  '.join(f'{k} {r[k]:.3f}' for k in SHOW))
+            if rep > 0:
+                print()
+                continue
+            dur, model_items = dur_tr, tr
+            if args.final:
+                feat = Featurizer(C.CONDITIONS[cond]['groups']).fit(items)
+                net, _ = train_model([feat.transform(it) for it in items], [it['labels'] for it in items],
+                                     epochs=best_ep, lr=args.lr, seed=seed)
+                dur, model_items = D.fit_durations([it['labels'] for it in items]), items
+            p = seg_model.save(cond, net, feat, dur, cfg, {'trained_at': stamp, 'videos': len(model_items),
+                                                           'val': {k: r[k] for k in SHOW}, 'title': title})
+            print(f'   保存: {p}\n')
 
     df = pd.DataFrame(rows)
-    df.to_csv(out / 'summary.csv', index=False, encoding='utf-8-sig')
+    df.to_csv(out / 'runs.csv', index=False, encoding='utf-8-sig')
     pd.concat(per_video).to_csv(out / 'per_video.csv', index=False, encoding='utf-8-sig')
-    (out / 'settings.json').write_text(json.dumps({'args': vars(args), 'train': [it['name'] for it in tr],
-                                                   'val': [it['name'] for it in va]}, ensure_ascii=False, indent=1))
-    print('=== 検証の動画での結果 ===')
-    print(df[['condition', 'dims'] + SHOW].to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    metrics = SHOW + ['f1_遷移', 'f1_静止', 'f1_動作']
+    agg = df.groupby('condition', sort=False)[metrics].agg(['mean', 'std'])
+    agg.columns = [f'{m}_{s}' for m, s in agg.columns]
+    agg.insert(0, 'dims', df.groupby('condition', sort=False)['dims'].first())
+    agg.to_csv(out / 'summary.csv', encoding='utf-8-sig')
+    (out / 'settings.json').write_text(json.dumps({'args': vars(args), 'splits': splits}, ensure_ascii=False, indent=1))
+    many = args.repeats > 1
+    print(f'=== 検証の動画での結果（{args.repeats} 回の平均' + (' ± 標準偏差' if many else '') + '）===')
+    show = pd.DataFrame({'dims': agg['dims']})
+    for m in SHOW:
+        show[m] = [f'{a:.3f}' + (f'±{b:.3f}' if many else '') for a, b in zip(agg[f'{m}_mean'], agg[f'{m}_std'].fillna(0))]
+    print(show.to_string())
     print(f'\n保存: {out}')
 
 
