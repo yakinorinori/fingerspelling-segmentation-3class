@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""
+評価ツール：評価用の動画を条件ごとのモデルで切り、切り出した動画を見て「正しく切れたか」を判定して記録する
+
+  python app.py            → http://localhost:5010
+
+判定（条件ごと・動画ごと）
+  1 正しく切れた    切り出した動画のそれぞれに、指文字が1文字ずつ入っている
+  2 多く切れた      1文字が2本以上に分かれた（切れ目が多い）
+  3 切れていない    2文字以上が1本に入っている（切れ目が足りない）
+  4 ずれた          本数は合っているが、切れ目の位置がずれて文字が欠けたり隣の文字が入ったりしている
+記録: results/eval/judgments.csv（動画・条件ごとに1行。判定し直すと上書き）
+"""
+import csv
+import hashlib
+import json
+import subprocess
+import threading
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+from flask import Flask, jsonify, render_template, request, send_file
+
+import config
+import landmarks as LM
+import seg_model
+import segment as SG
+from conditions import CONDITIONS
+
+app = Flask(__name__)
+EVAL_DIR = config.RESULT_DIR / 'eval'
+JUDGE_CSV = EVAL_DIR / 'judgments.csv'
+PLAYBACK_DIR = config.CACHE_DIR / 'playback'
+JUDGMENTS = {'ok': '正しく切れた', 'over': '多く切れた', 'under': '切れていない', 'shift': 'ずれた'}
+BROWSER_CODECS = {'avc1', 'h264', 'x264', 'hev1', 'hvc1', 'vp09', 'av01'}
+run_lock = threading.Lock()
+csv_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- 評価用のフォルダ
+def eval_dirs():
+    """[{name, path}]（config.json の eval_dirs。文字列だけのときは名前をフォルダ名にする）"""
+    out, used = [], set()
+    for d in config.load().get('eval_dirs', []):
+        if isinstance(d, str):
+            d = {'name': Path(d).name, 'path': d}
+        name = d.get('name') or Path(d['path']).name
+        while name in used:
+            name += '_'
+        used.add(name)
+        out.append({'name': name, 'path': d['path']})
+    return out
+
+
+def list_videos():
+    out = []
+    for d in eval_dirs():
+        root = Path(d['path']).expanduser()
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob('*')):
+            if p.suffix.lower() in config.VIDEO_EXTS and not p.name.startswith('.') and '_labeled' not in p.stem:
+                out.append((f"{d['name']}/{p.relative_to(root).as_posix()}", p, d['name']))
+    return out
+
+
+def resolve(video_id):
+    name, _, rel = str(video_id).partition('/')
+    for d in eval_dirs():
+        if d['name'] == name:
+            root = Path(d['path']).expanduser().resolve()
+            p = (root / rel).resolve()
+            if p.is_file() and root in p.parents:
+                return p
+    return None
+
+
+# ---------------------------------------------------------------- 判定の記録
+def read_judgments():
+    if not JUDGE_CSV.exists():
+        return {}
+    with open(JUDGE_CSV, encoding='utf-8-sig') as f:
+        return {(r['video'], r['condition']): r for r in csv.DictReader(f)}
+
+
+def write_judgment(row):
+    with csv_lock:
+        rows = read_judgments()
+        rows[(row['video'], row['condition'])] = row
+        EVAL_DIR.mkdir(parents=True, exist_ok=True)
+        cols = ['video', 'condition', 'judgment', 'judgment_name', 'clips', 'note', 'judged_at']
+        with open(JUDGE_CSV, 'w', newline='', encoding='utf-8-sig') as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            for r in sorted(rows.values(), key=lambda r: (r['video'], r['condition'])):
+                w.writerow({k: r.get(k, '') for k in cols})
+
+
+# ---------------------------------------------------------------- 再生用の変換
+def playable(path):
+    cap = cv2.VideoCapture(str(path))
+    code = int(cap.get(cv2.CAP_PROP_FOURCC)).to_bytes(4, 'little').decode('ascii', 'replace').strip('\x00 ').lower()
+    cap.release()
+    if code in BROWSER_CODECS:
+        return path
+    st = path.stat()
+    out = PLAYBACK_DIR / (hashlib.md5(f'{path}|{st.st_size}|{st.st_mtime}'.encode()).hexdigest() + '.mp4')
+    if out.exists():
+        return out
+    exe = SG.ffmpeg_exe()
+    if exe is None:
+        return path
+    PLAYBACK_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix('.tmp.mp4')
+    r = subprocess.run([exe, '-v', 'error', '-y', '-i', str(path), '-an', '-c:v', 'libx264', '-preset', 'veryfast',
+                        '-crf', '20', '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                        '-movflags', '+faststart', str(tmp)])
+    if r.returncode == 0:
+        tmp.replace(out)
+        return out
+    return path
+
+
+# ---------------------------------------------------------------- 画面と API
+@app.route('/')
+def index():
+    return render_template('index.html', judgments=JUDGMENTS, judgment_keys=list(JUDGMENTS))
+
+
+@app.route('/api/settings', methods=['GET', 'PUT'])
+def api_settings():
+    if request.method == 'PUT':
+        dirs = [{'name': d.get('name', '').strip() or Path(d['path']).name, 'path': d['path'].strip()}
+                for d in (request.json or {}).get('eval_dirs', []) if d.get('path', '').strip()]
+        config.save({'eval_dirs': dirs})
+    dirs = eval_dirs()
+    return jsonify({'eval_dirs': dirs, 'ok': [Path(d['path']).expanduser().is_dir() for d in dirs]})
+
+
+@app.route('/api/conditions')
+def api_conditions():
+    out = []
+    for c in seg_model.available():
+        info = seg_model.load(c)['info']
+        out.append({'key': c, 'title': CONDITIONS.get(c, {}).get('title', info.get('title', c)),
+                    'val': info.get('val'), 'trained_at': info.get('trained_at')})
+    return jsonify(out)
+
+
+@app.route('/api/videos')
+def api_videos():
+    j = read_judgments()
+    conds = seg_model.available()
+    out = []
+    for vid, p, folder in list_videos():
+        done = [c for c in conds if (vid, c) in j]
+        out.append({'id': vid, 'name': p.name, 'folder': folder, 'judged': len(done), 'conditions': len(conds)})
+    return jsonify({'videos': out, 'folders': [d['name'] for d in eval_dirs()]})
+
+
+@app.route('/api/segment', methods=['POST'])
+def api_segment():
+    """動画1本 × 条件1つを切る（保存してあればすぐ返す）"""
+    vid, cond = request.json.get('video'), request.json.get('condition')
+    path = resolve(vid)
+    if path is None or cond not in seg_model.available():
+        return jsonify({'error': '動画か条件が見つかりません'}), 404
+    try:
+        with run_lock:
+            r = SG.run(path, cond)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': f'{type(e).__name__}: {e}'}), 500
+    stem = LM.norm(path.stem)
+    j = read_judgments().get((vid, cond))
+    return jsonify({'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
+                    'scale': r['scale'], 'clips': [f'/clip/{cond}/{stem}/{c}' for c in r['clips']],
+                    'p_gap': [p[0] for p in r['probs']], 'judgment': j})
+
+
+@app.route('/api/judge', methods=['POST'])
+def api_judge():
+    d = request.json
+    if d.get('judgment') not in JUDGMENTS:
+        return jsonify({'error': '判定がありません'}), 400
+    write_judgment({'video': d['video'], 'condition': d['condition'], 'judgment': d['judgment'],
+                    'judgment_name': JUDGMENTS[d['judgment']], 'clips': d.get('clips', ''), 'note': d.get('note', ''),
+                    'judged_at': datetime.now().isoformat(timespec='seconds')})
+    return jsonify({'ok': True})
+
+
+@app.route('/api/summary')
+def api_summary():
+    """条件ごとの判定の数と割合（judgments.csv から）"""
+    j = read_judgments()
+    folder = request.args.get('folder', '')
+    ids = {vid for vid, _, f in list_videos() if not folder or f == folder}
+    out = []
+    for c in seg_model.available():
+        rows = [r for (v, cc), r in j.items() if cc == c and v in ids]
+        n = len(rows)
+        cnt = {k: sum(r['judgment'] == k for r in rows) for k in JUDGMENTS}
+        out.append({'condition': c, 'title': CONDITIONS.get(c, {}).get('title', c), 'judged': n, 'videos': len(ids),
+                    **{k: cnt[k] for k in JUDGMENTS}, 'ok_rate': cnt['ok'] / n if n else None})
+    return jsonify(out)
+
+
+@app.route('/video/<path:vid>')
+def serve_video(vid):
+    p = resolve(vid)
+    return send_file(playable(p), conditional=True) if p else ('not found', 404)
+
+
+@app.route('/clip/<cond>/<stem>/<name>')
+def serve_clip(cond, stem, name):
+    p = (SG.CLIP_DIR / cond / stem / name).resolve()
+    if SG.CLIP_DIR.resolve() not in p.parents or not p.is_file():
+        return 'not found', 404
+    return send_file(p, conditional=True)
+
+
+if __name__ == '__main__':
+    print(config.show(config.load()))
+    print('評価用のフォルダ: ' + (', '.join(f"{d['name']}={d['path']}" for d in eval_dirs()) or 'まだありません（画面の ⚙設定 で登録）'))
+    print(f'学習済みの条件: {", ".join(seg_model.available()) or "まだありません（python train.py）"}')
+    app.run(host='127.0.0.1', port=5010, debug=False, threaded=True)

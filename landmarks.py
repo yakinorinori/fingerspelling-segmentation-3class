@@ -1,0 +1,182 @@
+# -*- coding: utf-8 -*-
+"""
+動画 → 右手と体の骨格（フレームごと）。一度計算した動画は cache/landmarks/ に保存して使い回すので、
+特徴量（seg_features.py）を直しても MediaPipe を動かし直す必要はない。
+
+  lm    (T,21,3) 右手（正規化座標 x, y と奥行き z）。右手が無いフレームは NaN
+  world (T,21,3) 右手（メートル単位の3次元座標）
+  pose  (T,33,3) 体（正規化座標 x, y と見えている確からしさ）。体が無いフレームは NaN
+右手の選び方: 体の右手首（Pose 16番）に一番近い手（手首どうしの距離が肩幅の0.6倍より遠ければ選ばない）。
+             体の右手首が見えないときは、手が1つだけならその手。
+"""
+import hashlib
+import importlib
+import sys
+import unicodedata
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+
+from config import CACHE_DIR, VIDEO_EXTS
+
+VERSION = 'lb-1'
+L_SHOULDER, R_SHOULDER, R_WRIST, L_WRIST = 11, 12, 16, 15
+VIS = 0.5
+MAX_DIST = 0.6
+
+
+def norm(name):
+    """macOS の濁点の分解（NFD）と全角・半角スペースの違いを吸収する"""
+    return unicodedata.normalize('NFC', str(name)).replace('　', '').replace(' ', '')
+
+
+# ---------------------------------------------------------------- ほかのリポジトリの読み込み
+_imported = {}
+
+
+def isolated_import(repo, names):
+    """features.py・models.py など同じ名前のファイルがリポジトリごとにあるので、読み込む間だけ外して読み込む"""
+    key = (str(repo), tuple(names))
+    if key in _imported:
+        return _imported[key]
+    repo = str(Path(repo).expanduser().resolve())
+    saved = {n: sys.modules.pop(n) for n in list(sys.modules) if n in names}
+    sys.path.insert(0, repo)
+    try:
+        mods = {n: importlib.import_module(n) for n in names}
+    finally:
+        sys.path.remove(repo)
+        for n in names:
+            sys.modules.pop(n, None)
+        sys.modules.update(saved)
+    _imported[key] = mods
+    return mods
+
+
+# ---------------------------------------------------------------- MediaPipe
+class Detector:
+    def __init__(self, cfg):
+        import mediapipe as mp
+        self.mp = mp
+        self.tasks = bool(cfg.get('hand_task') and cfg.get('pose_task')) or not hasattr(mp, 'solutions')
+        if self.tasks:
+            from mediapipe.tasks.python import BaseOptions, vision
+            if not (cfg.get('hand_task') and cfg.get('pose_task')):
+                raise RuntimeError('この mediapipe には mp.solutions がありません。config.json に hand_task と pose_task を書いてください')
+            mode = vision.RunningMode.VIDEO
+            self.hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(Path(cfg['hand_task']).expanduser())), running_mode=mode,
+                num_hands=2, min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5))
+            self.pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(Path(cfg['pose_task']).expanduser())), running_mode=mode))
+        else:
+            self.hands = mp.solutions.hands.Hands(static_image_mode=False, max_num_hands=2,
+                                                  min_detection_confidence=0.8, min_tracking_confidence=0.8)
+            self.pose = mp.solutions.pose.Pose(static_image_mode=False, model_complexity=1,
+                                               min_detection_confidence=0.5, min_tracking_confidence=0.5)
+
+    def __call__(self, rgb, t_ms):
+        """→ ([(lm 21×3, world 21×3 or None)], pose 33×3 or None)"""
+        if self.tasks:
+            img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+            hr = self.hands.detect_for_video(img, t_ms)
+            pr = self.pose.detect_for_video(img, t_ms)
+            hands = [([[p.x, p.y, p.z] for p in lm],
+                      [[p.x, p.y, p.z] for p in hr.hand_world_landmarks[k]] if k < len(hr.hand_world_landmarks) else None)
+                     for k, lm in enumerate(hr.hand_landmarks)]
+            pose = [[p.x, p.y, p.visibility or 0.0] for p in pr.pose_landmarks[0]] if pr.pose_landmarks else None
+        else:
+            hr = self.hands.process(rgb)
+            pr = self.pose.process(rgb)
+            ws = hr.multi_hand_world_landmarks or []
+            hands = [([[p.x, p.y, p.z] for p in lm.landmark],
+                      [[p.x, p.y, p.z] for p in ws[k].landmark] if k < len(ws) else None)
+                     for k, lm in enumerate(hr.multi_hand_landmarks or [])]
+            pose = [[p.x, p.y, p.visibility] for p in pr.pose_landmarks.landmark] if pr.pose_landmarks else None
+        return hands, pose
+
+    def close(self):
+        self.hands.close()
+        self.pose.close()
+
+
+def pick_right(hands, pose, w, h, flip=False):
+    """右手の番号（選べなければ None）"""
+    if not hands:
+        return None
+    rw, lw = (L_WRIST, R_WRIST) if flip else (R_WRIST, L_WRIST)      # 反転した画像では Pose の「右」は実際の左
+    if pose is not None and pose[rw][2] >= VIS:
+        P = np.array([[p[0] * w, p[1] * h] for p in pose])
+        sw = np.linalg.norm(P[L_SHOULDER] - P[R_SHOULDER]) or 1.0
+        d = [np.linalg.norm(np.array([lm[0][0] * w, lm[0][1] * h]) - P[rw]) / sw for lm, _ in hands]
+        k = int(np.argmin(d))
+        if d[k] > MAX_DIST:
+            return None
+        if pose[lw][2] >= VIS:                     # 左手首の方が近ければ左手
+            dl = np.linalg.norm(np.array([hands[k][0][0][0] * w, hands[k][0][0][1] * h]) - P[lw]) / sw
+            if dl < d[k]:
+                return None
+        return k
+    return 0 if len(hands) == 1 else None
+
+
+def extract(video, cfg):
+    cap = cv2.VideoCapture(str(video))
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    flip = bool(cfg.get('flip'))
+    det = Detector(cfg)
+    lms, worlds, poses = [], [], []
+    nan21, nan33 = np.full((21, 3), np.nan), np.full((33, 3), np.nan)
+    t = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if flip:
+                frame = cv2.flip(frame, 1)
+            hands, pose = det(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), int(round(t * 1000.0 / fps)))
+            t += 1
+            k = pick_right(hands, pose, w, h, flip)
+            lms.append(hands[k][0] if k is not None else nan21)
+            worlds.append(hands[k][1] if k is not None and hands[k][1] is not None else nan21)
+            poses.append(pose if pose is not None else nan33)
+    finally:
+        det.close()
+        cap.release()
+    return {'lm': np.asarray(lms, np.float32).reshape(-1, 21, 3), 'world': np.asarray(worlds, np.float32).reshape(-1, 21, 3),
+            'pose': np.asarray(poses, np.float32).reshape(-1, 33, 3), 'width': w, 'height': h, 'fps': float(fps)}
+
+
+def video_key(video, cfg):
+    p = Path(video)
+    st = p.stat()
+    h = hashlib.md5(f'{p.resolve()}|{st.st_size}|{st.st_mtime}|{bool(cfg.get("flip"))}|{VERSION}'.encode()).hexdigest()[:10]
+    return f'{norm(p.stem)}-{h}'
+
+
+def load(video, cfg, refresh=False):
+    path = CACHE_DIR / 'landmarks' / f'{video_key(video, cfg)}.npz'
+    if path.exists() and not refresh:
+        d = np.load(path)
+        return {k: (d[k].item() if d[k].ndim == 0 else d[k]) for k in d.files}
+    raw = extract(video, cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **raw)
+    return raw
+
+
+def index_videos(dirs):
+    """{正規化した動画名: パス}（サブフォルダも。*_labeled は元のコードの出力なので除く）"""
+    out = {}
+    for d in dirs:
+        d = Path(d).expanduser()
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob('*')):
+            if p.suffix.lower() in VIDEO_EXTS and not p.name.startswith('.') and '_labeled' not in p.stem:
+                out.setdefault(norm(p.stem), p)
+    return out

@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>単語分割の評価（3クラス）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, 'Hiragino Sans', 'Segoe UI', sans-serif; background: #f4f5f7; color: #2b2f36; padding: 0 16px 24px; }
+  button { font: inherit; cursor: pointer; border: 1px solid #c9ced6; background: #fff; border-radius: 6px; padding: 5px 10px; }
+  button.primary { background: #3d7be0; color: #fff; border-color: #3d7be0; }
+  select, input[type=text] { font: inherit; padding: 4px 6px; border: 1px solid #c9ced6; border-radius: 6px; }
+  .top { position: sticky; top: 0; z-index: 20; background: #f4f5f7; display: flex; align-items: center; gap: 14px; padding: 10px 0; }
+  .top h1 { font-size: 19px; white-space: nowrap; }
+  .progress { flex: 1; background: #fff; border-radius: 10px; padding: 6px 12px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .progress .txt { font-size: 13px; margin-bottom: 4px; }
+  .progress .txt b { font-size: 17px; color: #2e7d32; }
+  .bar { height: 8px; background: #e6e9ee; border-radius: 4px; overflow: hidden; }
+  .bar div { height: 100%; background: #43a047; transition: width .3s; }
+  .layout { display: grid; grid-template-columns: 260px 1fr; gap: 14px; }
+  .panel { background: #fff; border-radius: 10px; padding: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .list { max-height: calc(100vh - 150px); overflow-y: auto; }
+  .list .head { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; font-size: 12px; align-items: center; }
+  .item { font-size: 12px; padding: 5px 7px; border-radius: 6px; cursor: pointer; display: flex; justify-content: space-between; gap: 4px; }
+  .item:hover { background: #eef3fb; }
+  .item.active { background: #3d7be0; color: #fff; }
+  .item .st { font-size: 11px; color: #888; white-space: nowrap; }
+  .item.active .st { color: #dfe8f8; }
+  .item .done { color: #2e7d32; font-weight: bold; }
+  video.main { width: 100%; max-height: 46vh; background: #000; border-radius: 8px; }
+  .vtitle { font-size: 14px; font-weight: bold; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .tracks { margin-top: 6px; }
+  .track { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
+  .track .lb { width: 70px; font-size: 11px; color: #555; text-align: right; }
+  .track canvas { flex: 1; height: 26px; background: #f0f2f5; border-radius: 4px; cursor: pointer; }
+  .cards { display: grid; gap: 10px; margin-top: 12px; }
+  .card { background: #fff; border-radius: 10px; padding: 10px 12px; box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 2px solid transparent; }
+  .card.active { border-color: #3d7be0; }
+  .card .ch { display: flex; justify-content: space-between; align-items: center; font-size: 13px; margin-bottom: 6px; gap: 8px; }
+  .card .ch b { font-size: 14px; }
+  .clips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
+  .clip { flex: 0 0 auto; text-align: center; font-size: 11px; color: #666; }
+  .clip video { height: 120px; background: #000; border-radius: 6px; display: block; }
+  .clip.playing video { outline: 3px solid #f9a825; }
+  .judge { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
+  .judge button.sel { color: #fff; }
+  .judge button.sel.ok { background: #43a047; border-color: #43a047; }
+  .judge button.sel.over { background: #fb8c00; border-color: #fb8c00; }
+  .judge button.sel.under { background: #e53935; border-color: #e53935; }
+  .judge button.sel.shift { background: #8e24aa; border-color: #8e24aa; }
+  .judge input { flex: 1; min-width: 160px; font-size: 12px; }
+  .msg { font-size: 12px; color: #888; }
+  .hint { font-size: 11px; color: #777; line-height: 1.7; margin-top: 10px; }
+  .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 50; align-items: center; justify-content: center; }
+  .modal-bg.show { display: flex; }
+  .modal { background: #fff; border-radius: 12px; padding: 16px; width: min(820px, 94vw); max-height: 86vh; overflow-y: auto; }
+  .modal h3 { font-size: 15px; margin-bottom: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  th, td { border-bottom: 1px solid #e3e6eb; padding: 5px 6px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  .dir-row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
+  .flash { position: fixed; left: 50%; top: 14px; transform: translateX(-50%); background: rgba(0,0,0,.78); color: #fff;
+           padding: 7px 14px; border-radius: 8px; font-size: 13px; z-index: 60; display: none; }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>✂️ 単語分割の評価（3クラス）</h1>
+  <div class="progress">
+    <div class="txt" id="progTxt">－</div>
+    <div class="bar"><div id="progBar" style="width:0"></div></div>
+  </div>
+  <button onclick="openSummary()">📊 集計</button>
+  <button onclick="openSettings()">⚙ 設定</button>
+</div>
+
+<div class="layout">
+  <div class="panel list">
+    <div class="head">
+      <select id="folder" onchange="renderList(); renderProgress()"></select>
+      <label><input type="checkbox" id="hideDone" onchange="renderList()"> 判定済みを隠す</label>
+      <label title="条件の名前を隠し、並び順を動画ごとに入れ替える（思い込みで判定しないように）">
+        <input type="checkbox" id="blind" onchange="renderCards()"> 条件名を隠す</label>
+    </div>
+    <div id="list"></div>
+    <div class="hint">
+      ⌨️ ショートカット<br>
+      1 正しく切れた　2 多く切れた<br>3 切れていない　4 ずれた<br>
+      （選んでいる条件を判定して次の条件へ）<br>
+      ↑ ↓ 条件を選ぶ　C 切った動画を順に再生<br>
+      Space 元の動画の再生・停止<br>
+      ] / N 次の動画　[ / P 前の動画
+    </div>
+  </div>
+
+  <div>
+    <div class="panel">
+      <div class="vtitle"><span id="vname">左の一覧から動画を選んでください</span><span class="msg" id="vmsg"></span></div>
+      <video class="main" id="player" controls preload="auto"></video>
+      <div class="tracks" id="tracks"></div>
+    </div>
+    <div class="cards" id="cards"></div>
+  </div>
+</div>
+
+<div class="modal-bg" id="summaryModal" onclick="if (event.target === this) this.classList.remove('show')"><div class="modal">
+  <h3>📊 条件ごとの判定（<span id="sumFolder"></span>）</h3>
+  <table id="sumTable"></table>
+  <div class="hint">正しく切れた割合 = 正しく切れた ÷ 判定した動画。記録は results/eval/judgments.csv</div>
+  <div style="text-align:right;margin-top:8px"><button onclick="document.getElementById('summaryModal').classList.remove('show')">閉じる</button></div>
+</div></div>
+
+<div class="modal-bg" id="settingsModal"><div class="modal">
+  <h3>⚙ 評価用の動画のフォルダ</h3>
+  <div class="hint" style="margin:0 0 8px">学習に使っていない動画のフォルダを登録します（複数可・サブフォルダも含む）。</div>
+  <div id="dirRows"></div>
+  <div style="display:flex;justify-content:space-between;margin-top:10px">
+    <button onclick="editDirs.push({name:'',path:''}); renderDirs()">＋ フォルダを追加</button>
+    <span><button onclick="closeSettings()">閉じる</button> <button class="primary" onclick="saveSettings()">保存</button></span>
+  </div>
+</div></div>
+<div class="flash" id="flash"></div>
+
+<script>
+const JUDGMENTS = {{ judgments | tojson }};
+const JKEYS = {{ judgment_keys | tojson }};          // 1〜4 のキーの順（正しく切れた・多く切れた・切れていない・ずれた）
+const COLORS = ['#3d7be0', '#43a047', '#fb8c00', '#8e24aa', '#00897b', '#e53935', '#6d4c41', '#546e7a', '#c0ca33'];
+let videos = [], folders = [], conds = [], current = null, results = {}, order = [], active = 0, loading = false;
+const player = document.getElementById('player');
+const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+function flash(t) { const e = document.getElementById('flash'); e.textContent = t; e.style.display = 'block';
+  clearTimeout(e._t); e._t = setTimeout(() => e.style.display = 'none', 1300); }
+
+// ---------------- 一覧
+async function loadAll() {
+  conds = await (await fetch('/api/conditions')).json();
+  const d = await (await fetch('/api/videos')).json();
+  videos = d.videos; folders = d.folders;
+  const sel = document.getElementById('folder'), cur = sel.value;
+  sel.innerHTML = '<option value="">すべてのフォルダ</option>' + folders.map(f => `<option>${esc(f)}</option>`).join('');
+  if (folders.includes(cur)) sel.value = cur;
+  renderList(); renderProgress();
+  if (!conds.length) document.getElementById('vmsg').textContent = '学習済みの条件がありません（python train.py）';
+}
+function shown() {
+  const f = document.getElementById('folder').value, hide = document.getElementById('hideDone').checked;
+  return videos.filter(v => (!f || v.folder === f) && !(hide && v.conditions && v.judged >= v.conditions && v.id !== current));
+}
+function renderList() {
+  const el = document.getElementById('list');
+  const list = shown();
+  el.innerHTML = list.map(v => `<div class="item ${v.id === current ? 'active' : ''}" data-id="${esc(v.id)}" title="${esc(v.id)}">
+      <span>${esc(v.name)}</span><span class="st">${v.judged >= v.conditions && v.conditions ? '<span class="done">✓</span>' : ''}${v.judged}/${v.conditions}</span></div>`).join('')
+    || '<div class="msg">動画がありません。⚙ 設定で評価用のフォルダを登録してください</div>';
+  el.querySelectorAll('.item').forEach(it => it.onclick = () => openVideo(it.dataset.id));
+}
+function renderProgress() {
+  const f = document.getElementById('folder').value;
+  const vs = videos.filter(v => !f || v.folder === f);
+  const total = vs.length * conds.length, done = vs.reduce((s, v) => s + Math.min(v.judged, conds.length), 0);
+  const vdone = vs.filter(v => v.conditions && v.judged >= v.conditions).length;
+  document.getElementById('progTxt').innerHTML =
+    `<b>${vdone}</b> / ${vs.length} 本の動画を判定済み（条件 ${conds.length} 個 × 動画：${done} / ${total}・${total ? Math.round(100 * done / total) : 0}%）`;
+  document.getElementById('progBar').style.width = (total ? 100 * done / total : 0) + '%';
+}
+
+// ---------------- 動画を開く（条件ごとに切る。保存してあればすぐ）
+async function openVideo(id) {
+  if (loading || !id) return;
+  loading = true; current = id; results = {}; active = 0;
+  renderList(); window.scrollTo({top: 0});
+  document.getElementById('vname').textContent = id;
+  player.src = '/video/' + id.split('/').map(encodeURIComponent).join('/');
+  // 条件名を隠すときの並び順（動画ごとに決まった順で入れ替える）
+  order = conds.map(c => c.key);
+  let seed = [...id].reduce((s, ch) => (s * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  if (document.getElementById('blind').checked) order.sort(() => ((seed = (seed * 1103515245 + 12345) >>> 0) % 3) - 1);
+  renderCards();
+  for (let i = 0; i < order.length; i++) {
+    const c = order[i];
+    document.getElementById('vmsg').textContent = `切っています… ${i + 1}/${order.length}（初めての動画は骨格と特徴量の計算に時間がかかります）`;
+    try {
+      const r = await (await fetch('/api/segment', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                   body: JSON.stringify({video: id, condition: c})})).json();
+      results[c] = r;
+    } catch (e) { results[c] = {error: String(e)}; }
+    if (current !== id) { loading = false; return; }
+    renderCards(); drawTracks();
+  }
+  document.getElementById('vmsg').textContent = '';
+  loading = false;
+}
+function condTitle(c, i) {
+  if (document.getElementById('blind').checked) return `条件 ${String.fromCharCode(65 + i)}`;
+  const k = conds.find(x => x.key === c); return k ? k.title : c;
+}
+function renderCards() {
+  const el = document.getElementById('cards');
+  if (!current) { el.innerHTML = ''; return; }
+  el.innerHTML = order.map((c, i) => {
+    const r = results[c];
+    let body = '<div class="msg">切っています…</div>';
+    if (r && r.error) body = `<div class="msg" style="color:#e53935">${esc(r.error)}</div>`;
+    else if (r) {
+      const j = r.judgment ? r.judgment.judgment : '';
+      body = `<div class="clips">${r.clips.map((u, k) => `<div class="clip" data-k="${k}"><video src="${u}" muted playsinline preload="metadata"
+                 onclick="this.paused ? this.play() : this.pause()"></video>${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
+                 || '<div class="msg">文字区間が見つかりませんでした</div>'}</div>
+        <div class="judge">${JKEYS.map((k, n) => `<button class="${k} ${j === k ? 'sel' : ''}" onclick="judge('${c}', '${k}')">${n + 1} ${JUDGMENTS[k]}</button>`).join('')}
+          <input type="text" id="note_${c}" placeholder="メモ（どの文字が・どうずれたか など）" value="${esc(r.judgment ? r.judgment.note : '')}"
+                 onchange="if (results['${c}'].judgment) judge('${c}', results['${c}'].judgment.judgment, true)"></div>`;
+    }
+    const n = r && r.clips ? `${r.clips.length} 本` : '';
+    return `<div class="card ${i === active ? 'active' : ''}" data-i="${i}" onclick="setActive(${i})">
+      <div class="ch"><b><span style="color:${COLORS[i % COLORS.length]}">■</span> ${esc(condTitle(c, i))}</b><span class="msg">${n}</span></div>${body}</div>`;
+  }).join('');
+}
+function setActive(i) {
+  active = (i + order.length) % order.length;
+  document.querySelectorAll('.card').forEach(c => c.classList.toggle('active', +c.dataset.i === active));
+  document.querySelector(`.card[data-i="${active}"]`)?.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+}
+async function judge(c, k, keepActive) {
+  const r = results[c];
+  if (!r || r.error) return;
+  const note = document.getElementById('note_' + c)?.value || '';
+  const res = await (await fetch('/api/judge', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({video: current, condition: c, judgment: k, note, clips: r.clips.length})})).json();
+  if (!res.ok) { flash('記録できませんでした'); return; }
+  r.judgment = {judgment: k, note};
+  const v = videos.find(x => x.id === current);
+  if (v) v.judged = order.filter(x => results[x] && results[x].judgment).length;
+  renderCards(); renderProgress(); renderList();
+  if (!keepActive) {
+    const next = order.findIndex((x, i) => i > active && !(results[x] && results[x].judgment));
+    if (next >= 0) setActive(next);
+    else if (order.every(x => results[x] && results[x].judgment)) flash('この動画はすべて判定しました（] で次の動画）');
+  }
+}
+// 選んでいる条件の切った動画を順に再生
+function playClips() {
+  const card = document.querySelector(`.card[data-i="${active}"]`);
+  if (!card) return;
+  const vs = [...card.querySelectorAll('.clip')];
+  let k = 0;
+  const next = () => {
+    vs.forEach(c => c.classList.remove('playing'));
+    if (k >= vs.length) return;
+    const c = vs[k++], v = c.querySelector('video');
+    c.classList.add('playing'); v.currentTime = 0; v.onended = next; v.play();
+  };
+  next();
+}
+
+// ---------------- タイムライン（条件ごとの文字区間と切れ目。元の動画と同期）
+function drawTracks() {
+  const el = document.getElementById('tracks');
+  el.innerHTML = order.map((c, i) => `<div class="track"><span class="lb">${esc(document.getElementById('blind').checked ? condTitle(c, i) : c.split('_')[0])}</span>
+     <canvas id="tl_${i}"></canvas></div>`).join('');
+  order.forEach((c, i) => {
+    const cv = document.getElementById('tl_' + i);
+    cv.onclick = e => { const r = results[c]; if (!r || !r.frames) return;
+      const f = Math.floor((e.offsetX / cv.clientWidth) * r.frames); player.currentTime = (f + 0.5) / r.fps; };
+  });
+  paintTracks();
+}
+function paintTracks() {
+  order.forEach((c, i) => {
+    const cv = document.getElementById('tl_' + i), r = results[c];
+    if (!cv) return;
+    const W = cv.width = cv.clientWidth * devicePixelRatio, H = cv.height = cv.clientHeight * devicePixelRatio;
+    const g = cv.getContext('2d');
+    g.clearRect(0, 0, W, H);
+    if (!r || !r.frames) return;
+    const x = f => f / r.frames * W;
+    g.fillStyle = COLORS[i % COLORS.length] + '99';
+    r.segments.forEach(([a, b]) => g.fillRect(x(a), 3, x(b) - x(a), H - 6));
+    g.strokeStyle = '#555'; g.lineWidth = devicePixelRatio; g.beginPath();          // 遷移の確率
+    r.p_gap.forEach((p, f) => { const y = H - 2 - p * (H - 4); f ? g.lineTo(x(f + 0.5), y) : g.moveTo(x(f + 0.5), y); }); g.stroke();
+    g.fillStyle = '#e53935';                                                       // 切れ目（赤）
+    r.segments.forEach(([a, b]) => { g.fillRect(x(a) - devicePixelRatio, 0, 2 * devicePixelRatio, H); g.fillRect(x(b) - devicePixelRatio, 0, 2 * devicePixelRatio, H); });
+    g.fillStyle = '#fff'; g.font = `${10 * devicePixelRatio}px sans-serif`;
+    r.segments.forEach(([a, b], k) => g.fillText(k + 1, x(a) + 3, H / 2 + 4 * devicePixelRatio));
+    if (player.duration) {                                                         // 再生位置
+      g.fillStyle = '#111'; g.fillRect(player.currentTime / player.duration * W - devicePixelRatio, 0, 2 * devicePixelRatio, H);
+    }
+  });
+}
+player.addEventListener('timeupdate', paintTracks);
+player.addEventListener('seeked', paintTracks);
+window.addEventListener('resize', paintTracks);
+
+// ---------------- ショートカット
+document.addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  if (document.querySelector('.modal-bg.show')) return;
+  const k = e.key;
+  if (['1', '2', '3', '4'].includes(k)) { e.preventDefault(); const c = order[active]; if (c) judge(c, JKEYS[+k - 1]); }
+  else if (k === 'ArrowDown') { e.preventDefault(); setActive(active + 1); }
+  else if (k === 'ArrowUp') { e.preventDefault(); setActive(active - 1); }
+  else if (k === 'c' || k === 'C') { e.preventDefault(); playClips(); }
+  else if (k === ' ') { e.preventDefault(); player.paused ? player.play() : player.pause(); }
+  else if (k === ']' || k === 'n' || k === 'N') { e.preventDefault(); go(1); }
+  else if (k === '[' || k === 'p' || k === 'P') { e.preventDefault(); go(-1); }
+});
+document.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
+function go(dir) {
+  const ids = shown().map(v => v.id), i = ids.indexOf(current);
+  const j = i < 0 ? 0 : i + dir;
+  if (j < 0 || j >= ids.length) { flash(dir > 0 ? '最後の動画です' : '最初の動画です'); return; }
+  openVideo(ids[j]);
+}
+
+// ---------------- 集計
+async function openSummary() {
+  const f = document.getElementById('folder').value;
+  const rows = await (await fetch('/api/summary?folder=' + encodeURIComponent(f))).json();
+  document.getElementById('sumFolder').textContent = f || 'すべてのフォルダ';
+  const pct = (a, n) => n ? `${a}（${Math.round(100 * a / n)}%）` : '－';
+  document.getElementById('sumTable').innerHTML = '<tr><th>条件</th><th>判定</th>' + JKEYS.map(k => `<th>${JUDGMENTS[k]}</th>`).join('') + '</tr>' +
+    rows.map(r => `<tr><td>${esc(r.title)}</td><td>${r.judged} / ${r.videos}</td>` +
+      JKEYS.map(k => `<td>${k === 'ok' ? '<b>' : ''}${pct(r[k], r.judged)}${k === 'ok' ? '</b>' : ''}</td>`).join('') + '</tr>').join('');
+  document.getElementById('summaryModal').classList.add('show');
+}
+
+// ---------------- ⚙ 設定
+let editDirs = [], dirOk = [];
+async function openSettings() {
+  const d = await (await fetch('/api/settings')).json();
+  editDirs = d.eval_dirs.map(x => ({...x})); dirOk = d.ok; renderDirs();
+  document.getElementById('settingsModal').classList.add('show');
+}
+function renderDirs() {
+  document.getElementById('dirRows').innerHTML = editDirs.map((x, i) => `<div class="dir-row">
+    <input type="text" style="width:130px" placeholder="呼び名" value="${esc(x.name)}" onchange="editDirs[${i}].name=this.value">
+    <input type="text" style="flex:1" placeholder="フォルダのパス" value="${esc(x.path)}" onchange="editDirs[${i}].path=this.value">
+    <span class="msg" style="width:60px">${i < dirOk.length ? (dirOk[i] ? '✓ あり' : '✗ なし') : ''}</span>
+    <button onclick="editDirs.splice(${i},1); dirOk.splice(${i},1); renderDirs()">削除</button></div>`).join('');
+}
+function closeSettings() { document.getElementById('settingsModal').classList.remove('show'); }
+async function saveSettings() {
+  const d = await (await fetch('/api/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'},
+                                                body: JSON.stringify({eval_dirs: editDirs})})).json();
+  editDirs = d.eval_dirs.map(x => ({...x})); dirOk = d.ok; renderDirs(); loadAll();
+}
+loadAll();
+</script>
+</body>
+</html>

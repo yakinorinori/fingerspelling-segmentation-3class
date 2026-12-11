@@ -1,0 +1,561 @@
+# -*- coding: utf-8 -*-
+"""
+遷移／静止／動作 の3クラス分類の特徴量（学習 train.py と切り出し segment.py が同じ関数を使う）
+
+グループ（どれを使うかは conditions.py の条件で決める）
+  A      既存の3クラスの特徴量（eval_transformer.py と同じ計算。hand.pickle の1位の文字は確信度と重なるので除く）125
+  B1     手の形：5本×3関節の曲がり・指の伸び具合・となりの指の開き（3次元の座標 world）24
+  B2     指ごとの動き：B1 の変化（1・3フレーム）・手のひらから見た指先の速さ（指ごと・平均）と、
+         その速さを動画の中の中央値で割ったもの（速く表現する人・ゆっくりの人の差をそろえる）72
+  B3     手の向き：手首→中指の付け根の向き・手のひらの法線・向きの変わる速さ（1・3フレーム）8
+  B4     体に対する位置：手首の横・縦（両肩の中点が原点・肩幅単位）・手の大きさ÷肩幅・体と右手が取れたか 5
+  B5     位置のガウス分布：B4 の位置の指文字らしさ（学習データの静止・動作フレームで作る混合ガウス分布の対数尤度）。
+         学習データで作るので、ここではなく seg_data.Featurizer が足す 1
+  B6     手全体の動き：手首の速さ（肩幅単位、1・3フレーム）・動く向き（横・縦）・速さの変化と、
+         速さを動画の中の中央値で割ったもの 8
+  B7     右手の有無・その切り替わり 2
+  C1     手型7クラスSVM：7クラスの確率・最大値・2位との差・エントロピー・前後3フレームでの確率の変化 11
+  C2t    動き5クラス（Transformer）：5クラスの確率・最大値・2位との差・エントロピー・確率の変化 9
+  C2c    動き5クラス（1D-CNN）：同上 9
+  C3     単体認識の3モデル（静止状態SVM・動作指文字・統一）：それぞれ最大値・2位との差・エントロピー・確率の変化 12
+  C3top  単体認識の3モデルの 1〜5位の確率 15
+
+特徴量を直すとき: 関数を直せば、そのグループの保存済みの計算結果（cache/features/）は自動で作り直す
+（関数のコードから鍵を作る）。MediaPipe の骨格（cache/landmarks/）は使い回す。
+"""
+import hashlib
+import inspect
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+import body_location
+from config import CACHE_DIR, exists
+from landmarks import isolated_import
+
+TIPS = [4, 8, 12, 16, 20]
+ROOTS = [1, 5, 9, 13, 17]
+MIDS = [2, 6, 10, 14, 18]
+FINGER_CHAINS = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 14, 15, 16], [0, 17, 18, 19, 20]]
+FINGER_NAMES = ['thumb', 'index', 'middle', 'ring', 'pinky']
+JOINT_NAMES = ['base', 'mid', 'tip']
+L_SHOULDER, R_SHOULDER = 11, 12
+
+
+# ================================================================ 共通
+def valid_of(lm):
+    return ~np.isnan(lm).any(axis=(1, 2))
+
+
+def angle_3d(p1, p2, p3):
+    """p2 を頂点とする角度（ラジアン）。(T,3) ずつ"""
+    v1, v2 = p1 - p2, p3 - p2
+    c = (v1 * v2).sum(-1) / (np.linalg.norm(v1, axis=-1) * np.linalg.norm(v2, axis=-1) + 1e-12)
+    return np.arccos(np.clip(c, -1, 1))
+
+
+def shift_diff(x, d):
+    """中心差分の大きさ ||x[t+d] - x[t-d]|| / (2d)。x (T,D)。端と NaN は NaN"""
+    T = len(x)
+    out = np.full(T, np.nan, np.float32)
+    if T > 2 * d:
+        out[d:T - d] = np.linalg.norm(x[2 * d:] - x[:T - 2 * d], axis=1) / (2 * d)
+    return out
+
+
+def signed_diff(x, d):
+    """列ごとの中心差分 (x[t+d] - x[t-d]) / (2d)"""
+    T = len(x)
+    out = np.full(x.shape, np.nan, np.float32)
+    if T > 2 * d:
+        out[d:T - d] = (x[2 * d:] - x[:T - 2 * d]) / (2 * d)
+    return out
+
+
+def rel_to_median(x):
+    """動画の中の中央値で割る（その人の普段の速さに対する比。決め打ちの数字を使わずに個人差をそろえる）"""
+    m = np.nanmedian(x, axis=0) if np.isfinite(x).any() else np.nan
+    return (x / np.where(np.asarray(m) > 0, m, np.nan)).astype(np.float32)
+
+
+def prob_summary(p, prefix):
+    """確率 (T,C) → 最大値・2位との差・エントロピー・前後3フレームでの確率の変化（JSダイバージェンス）"""
+    C = p.shape[1]
+    q = np.where(np.isnan(p), 1.0 / C, p)
+    s = np.sort(q, 1)
+    mx = s[:, -1]
+    margin = s[:, -1] - s[:, -2] if C > 1 else s[:, -1]
+    qc = np.clip(q, 1e-8, 1)
+    ent = -(qc * np.log(qc)).sum(1) / np.log(C)
+    js = np.full(len(p), np.nan, np.float32)
+    d = 3
+    if len(p) > 2 * d:
+        a, b = qc[2 * d:], qc[:-2 * d]
+        m = (a + b) / 2
+        js[d:-d] = 0.5 * ((a * np.log(a / m)).sum(1) + (b * np.log(b / m)).sum(1)) / np.log(2)
+    bad = np.isnan(p).all(1)
+    X = np.stack([mx, margin, ent, js], 1).astype(np.float32)
+    X[bad] = np.nan
+    return X, [f'{prefix}_max', f'{prefix}_margin', f'{prefix}_entropy', f'{prefix}_change']
+
+
+def _world(raw):
+    W = raw['world'].astype(np.float64)
+    W[~valid_of(raw['lm'])] = np.nan
+    return W
+
+
+# ================================================================ A 既存の3クラスの特徴量（eval_transformer.py と同じ）
+def group_A(raw, cfg, ctx):
+    """
+    eval_transformer.py の extract_hand_features と同じ計算（正規化座標）。hand.pickle の1位の文字は除く。
+    元のコードと同じく、速さは「1つ前に手が取れたフレーム」との差を 1/30 秒で割る
+    """
+    L = raw['lm'].astype(np.float64)
+    T = len(L)
+    valid = valid_of(raw['lm'])
+    prev = np.full_like(L, np.nan)
+    last = None
+    for t in range(T):
+        prev[t] = last if last is not None else np.nan
+        if valid[t]:
+            last = L[t]
+    has_prev = ~np.isnan(prev).any(axis=(1, 2))
+    dist3 = lambda a, b: np.linalg.norm(a - b, axis=-1)
+    wrist, mroot = L[:, 0], L[:, 9]
+    fd = np.stack([dist3(wrist, L[:, t]) for t in TIPS], 1)
+    fa = np.stack([angle_3d(L[:, m], mroot, L[:, t]) for m, t in zip(MIDS, TIPS)], 1)
+    wm = dist3(wrist, mroot)[:, None]
+    en = np.stack([dist3(L[:, t], L[:, r]) ** 2 for t, r in zip(TIPS, ROOTS)], 1)
+    mom = np.where(has_prev[:, None, None], (L[:, TIPS] - np.nan_to_num(prev[:, TIPS])) * 30.0, 0.0).reshape(T, 15)
+    dx = np.where(has_prev, L[:, 0, 0] - np.nan_to_num(prev[:, 0, 0]), 0.0)
+    lr = np.maximum(dx, 0) / (np.maximum(-dx, 0) + 1e-6)
+    th = dist3(L[:, 4], L[:, 1])
+    thp = np.where(has_prev, dist3(np.nan_to_num(prev[:, 4]), np.nan_to_num(prev[:, 1])), th)
+    fe = (th + 1e-6) / (thp + 1e-6)
+    rel = (L - L[:, :1]).reshape(T, 63)
+    d2 = lambda a, b: np.linalg.norm(L[:, a, :2] - L[:, b, :2], axis=1)
+    adj = np.stack([d2(4, 8), d2(4, 12), d2(4, 16), d2(4, 20), d2(8, 12), d2(8, 5), d2(7, 11), d2(12, 9), d2(16, 20)], 1)
+    ang2 = lambda a, b: np.degrees(np.arctan2(L[:, b, 1] - L[:, a, 1], L[:, b, 0] - L[:, a, 0]))
+
+    def vertex(a, b, c):
+        ab, ac = L[:, b, :2] - L[:, a, :2], L[:, c, :2] - L[:, a, :2]
+        cs = (ab * ac).sum(1) / (np.linalg.norm(ab, axis=1) * np.linalg.norm(ac, axis=1) + 1e-12)
+        return np.degrees(np.arccos(np.clip(cs, -1, 1)))
+    xz = lambda a, b: np.degrees(np.arctan2(L[:, b, 2] - L[:, a, 2], L[:, b, 0] - L[:, a, 0]))
+    angs = ([ang2(9, t) for t in TIPS] + [vertex(t, 2, 17) for t in TIPS] +
+            [ang2(a, t) for a, t in zip([3, 7, 11, 15, 19], TIPS)] + [ang2(0, 9), xz(9, 2), xz(9, 19)])
+    X = np.concatenate([fd, fa, wm, fd.mean(1, keepdims=True), fa.mean(1, keepdims=True), en, mom,
+                        lr[:, None], fe[:, None], rel, adj, np.stack(angs, 1)], 1).astype(np.float32)
+    X[~valid] = np.nan
+    names = ([f'tip_dist_{i}' for i in range(5)] + [f'tip_angle_{i}' for i in range(5)] +
+             ['wrist_middle_dist', 'mean_dist', 'mean_angle'] + [f'energy_{i}' for i in range(5)] +
+             [f'momentum_{i}_{a}' for i in range(5) for a in 'xyz'] + ['left_right_ratio', 'flex_ext_ratio'] +
+             [f'rel_{k}_{a}' for k in range(21) for a in 'xyz'] + [f'adj_dist_{i}' for i in range(9)] +
+             [f'angle2d_{i}' for i in range(18)])
+    return X, names
+
+
+# ================================================================ B 新しい特徴量
+def _bends(W):
+    out = []
+    for ch in FINGER_CHAINS:
+        for j in range(3):
+            out.append(180.0 - np.degrees(angle_3d(W[:, ch[j]], W[:, ch[j + 1]], W[:, ch[j + 2]])))
+    return np.stack(out, 1).astype(np.float32)
+
+
+def _ext_spread(W):
+    ext, dirs = [], []
+    for ch in FINGER_CHAINS:
+        bones = sum(np.linalg.norm(W[:, ch[k + 1]] - W[:, ch[k]], axis=1) for k in range(1, 4))
+        ext.append(np.linalg.norm(W[:, ch[4]] - W[:, ch[1]], axis=1) / (bones + 1e-12))
+        dirs.append(W[:, ch[4]] - W[:, ch[1]])
+    S = [np.degrees(np.arccos(np.clip((dirs[i] * dirs[i + 1]).sum(1) /
+                                      (np.linalg.norm(dirs[i], axis=1) * np.linalg.norm(dirs[i + 1], axis=1) + 1e-12), -1, 1)))
+         for i in range(4)]
+    return np.concatenate([np.stack(ext, 1), np.stack(S, 1)], 1).astype(np.float32)
+
+
+def palm_frame(W):
+    """手のひらの座標系: 原点＝手首、y＝手首→中指の付け根、z＝手のひらの法線、x＝y×z。単位＝手首〜中指の付け根"""
+    o = W[:, 0]
+    y = W[:, 9] - o
+    size = np.linalg.norm(y, axis=1)
+    y = y / (size[:, None] + 1e-12)
+    z = np.cross(W[:, 5] - o, W[:, 17] - o)
+    z = z - (z * y).sum(1, keepdims=True) * y
+    z = z / (np.linalg.norm(z, axis=1, keepdims=True) + 1e-12)
+    return o, np.stack([np.cross(y, z), y, z], 1), size
+
+
+def group_B1(raw, cfg, ctx):
+    """手の形：曲がり（度。まっすぐ＝0）15・伸び具合（付け根〜指先÷指の長さ。まっすぐ＝1）5・となりの指の開き（度）4"""
+    W = _world(raw)
+    X = np.concatenate([_bends(W), _ext_spread(W)], 1)
+    names = ([f'bend_{f}_{j}' for f in FINGER_NAMES for j in JOINT_NAMES] + [f'ext_{f}' for f in FINGER_NAMES] +
+             [f'spread_{FINGER_NAMES[i]}_{FINGER_NAMES[i + 1]}' for i in range(4)])
+    return X, names
+
+
+def group_B2(raw, cfg, ctx):
+    """
+    指ごとの動き
+      B1 の24列の変化（1・3フレームの中心差分。正＝曲げている・伸ばしている・開いている）48
+      手のひらから見た指先の速さ（手全体の移動・回転を除く。指ごと＋平均、1・3フレーム）12
+      その速さ ÷ 動画の中の中央値 12
+    """
+    W = _world(raw)
+    shape = np.concatenate([_bends(W), _ext_spread(W)], 1)
+    base_names = ([f'bend_{f}_{j}' for f in FINGER_NAMES for j in JOINT_NAMES] + [f'ext_{f}' for f in FINGER_NAMES] +
+                  [f'spread_{FINGER_NAMES[i]}_{FINGER_NAMES[i + 1]}' for i in range(4)])
+    cols, names = [], []
+    for d in (1, 3):
+        cols.append(signed_diff(shape, d))
+        names += [f'{n}_v{d}' for n in base_names]
+    o, R, size = palm_frame(W)
+    tips = (np.einsum('tij,tkj->tki', R, W[:, TIPS] - o[:, None]) / (size[:, None, None] + 1e-12)).reshape(len(W), -1)
+    sp, spn = [], []
+    for d in (1, 3):
+        v = np.linalg.norm(signed_diff(tips.astype(np.float32), d).reshape(len(W), 5, 3), axis=2)
+        sp += [v, np.nanmean(v, 1, keepdims=True)]
+        spn += [f'tip_speed_{f}_v{d}' for f in FINGER_NAMES] + [f'tip_speed_mean_v{d}']
+    S = np.concatenate(sp, 1)
+    cols += [S, rel_to_median(S)]
+    names += spn + [f'{n}_rel' for n in spn]
+    return np.concatenate(cols, 1).astype(np.float32), names
+
+
+def _rot_angle(R, d):
+    """回転 R[t-d] → R[t+d] の角度（度/フレーム）"""
+    T = len(R)
+    out = np.full(T, np.nan, np.float32)
+    if T > 2 * d:
+        M = np.einsum('tij,tkj->tik', R[2 * d:], R[:T - 2 * d])
+        tr = np.trace(M, axis1=1, axis2=2)
+        out[d:T - d] = np.degrees(np.arccos(np.clip((tr - 1) / 2, -1, 1))) / (2 * d)
+    return out
+
+
+def group_B3(raw, cfg, ctx):
+    """手の向き：手首→中指の付け根の向き（x,y,z）・手のひらの法線（x,y,z）・向きの変わる速さ（度/フレーム、1・3フレーム）"""
+    W = _world(raw)
+    o, R, size = palm_frame(W)
+    X = np.concatenate([R[:, 1], R[:, 2], _rot_angle(R, 1)[:, None], _rot_angle(R, 3)[:, None]], 1).astype(np.float32)
+    X[~valid_of(raw['lm'])] = np.nan
+    return X, ['dir_x', 'dir_y', 'dir_z', 'normal_x', 'normal_y', 'normal_z', 'turn_v1', 'turn_v3']
+
+
+def group_B4(raw, cfg, ctx):
+    """体に対する位置：手首の横・縦（両肩の中点が原点・肩幅単位）・手の大きさ÷肩幅・体と右手が取れたか"""
+    w, h = raw['width'], raw['height']
+    T = len(raw['lm'])
+    X = np.full((T, 5), np.nan, np.float32)
+    for t in range(T):
+        P = raw['pose'][t]
+        pose = None if np.isnan(P).any() else [tuple(p) for p in P]
+        hands = [] if np.isnan(raw['lm'][t]).any() else [[(p[0], p[1]) for p in raw['lm'][t]]]
+        o = body_location.locate(pose, hands, w, h)
+        scale = np.nan
+        if o['hand_ok']:
+            sw = np.linalg.norm((P[L_SHOULDER, :2] - P[R_SHOULDER, :2]) * [w, h])
+            hs = np.linalg.norm((raw['lm'][t, 0, :2] - raw['lm'][t, 9, :2]) * [w, h])
+            scale = hs / sw if sw > 0 else np.nan
+        X[t] = [o['loc_x'] if o['loc_x'] is not None else np.nan, o['loc_y'] if o['loc_y'] is not None else np.nan,
+                scale, o['pose_ok'], o['hand_ok']]
+    ctx['B4'] = X
+    return X, ['loc_x', 'loc_y', 'hand_size_ratio', 'pose_ok', 'hand_ok']
+
+
+def group_B6(raw, cfg, ctx):
+    """手全体の動き：手首の速さ（肩幅単位、1・3フレーム）・動く向き（横・縦の成分）・速さの変化、速さ÷動画の中の中央値"""
+    loc = ctx.get('B4')
+    if loc is None:
+        loc = group_B4(raw, cfg, ctx)[0]
+    xy = loc[:, :2]
+    v1, v3 = shift_diff(xy, 1), shift_diff(xy, 3)
+    d = signed_diff(xy, 3)
+    dirn = d / (np.linalg.norm(d, axis=1, keepdims=True) + 1e-12)
+    acc = signed_diff(v1[:, None], 1)[:, 0]
+    S = np.stack([v1, v3], 1)
+    R = rel_to_median(S)
+    X = np.concatenate([S, dirn, acc[:, None], R, rel_to_median(np.abs(acc[:, None]))], 1).astype(np.float32)
+    return X, ['wrist_speed_v1', 'wrist_speed_v3', 'move_dir_x', 'move_dir_y', 'wrist_accel',
+               'wrist_speed_v1_rel', 'wrist_speed_v3_rel', 'wrist_accel_rel']
+
+
+def group_B7(raw, cfg, ctx):
+    v = valid_of(raw['lm']).astype(np.float32)
+    return np.stack([v, np.r_[0, np.abs(np.diff(v))]], 1).astype(np.float32), ['hand', 'hand_change']
+
+
+# ================================================================ C 確信度
+_models = {}
+HANDSHAPE_SEQ = 10          # 手型7クラスSVM が学習したときの窓（10フレーム）
+MOTION_WINDOW = 15
+
+
+def _handshape(cfg):
+    if not all(exists(cfg[k]) for k in ('handshape_model', 'handshape_scaler', 'handshape_dir')):
+        raise RuntimeError('C1 には手型7クラスSVM（config の handshape_*）が必要です')
+    key = ('hs', cfg['handshape_model'])
+    if key not in _models:
+        import joblib
+        _models[key] = {'svm': joblib.load(Path(cfg['handshape_model']).expanduser()),
+                        'scaler': joblib.load(Path(cfg['handshape_scaler']).expanduser()),
+                        'mod': isolated_import(cfg['handshape_dir'], ['generate_skeleton_training_data'])['generate_skeleton_training_data']}
+    return _models[key]
+
+
+def group_C1(raw, cfg, ctx):
+    """手型7クラスSVM：手が取れたフレームを並べ、各フレームを中心とする10フレームで7クラスの確率"""
+    pack = _handshape(cfg)
+    lm = raw['lm']
+    idx = np.flatnonzero(valid_of(lm))
+    C = len(pack['svm'].classes_)
+    P = np.full((len(lm), C), np.nan, np.float32)
+    if len(idx):
+        ext = pack['mod'].SkeletonFeatureExtractor.extract_features_from_frame
+        F = np.asarray([ext(SimpleNamespace(landmark=[SimpleNamespace(x=float(a[0]), y=float(a[1]), z=float(a[2])) for a in lm[t]]))
+                        for t in idx], np.float32)
+        n = len(F)
+        if n < HANDSHAPE_SEQ:
+            F = F[np.linspace(0, n - 1, HANDSHAPE_SEQ).round().astype(int)]
+        m = len(F)
+        starts = np.clip(np.arange(n) * (m / n) - HANDSHAPE_SEQ // 2, 0, m - HANDSHAPE_SEQ).astype(int)
+        P[idx] = pack['svm'].predict_proba(pack['scaler'].transform(np.stack([F[s:s + HANDSHAPE_SEQ].reshape(-1) for s in starts])))
+    S, sn = prob_summary(P, 'hs')
+    return np.concatenate([P, S], 1), [f'hs_p{c}' for c in pack['svm'].classes_] + sn
+
+
+def _motion(cfg, key):
+    path = cfg[key]
+    if not (exists(path) and exists(cfg['motion_repo'])):
+        raise RuntimeError(f'動きのモデル（config の {key}）が見つかりません')
+    k = ('mo', path)
+    if k not in _models:
+        import torch
+        M = isolated_import(cfg['motion_repo'], ['features', 'models'])
+        ck = torch.load(Path(path).expanduser(), map_location='cpu', weights_only=False)
+        net = M['models'].build_model(ck['model'], ck['in_dim'], ck['num_classes'])
+        net.load_state_dict(ck['state_dict'])
+        net.eval()
+        _models[k] = {'net': net, 'ck': ck, 'features': M['features']}
+    return _models[k]
+
+
+def _motion_group(raw, cfg, key, prefix):
+    import torch
+    pack = _motion(cfg, key)
+    ck, lm = pack['ck'], raw['lm']
+    T = len(lm)
+    C = int(ck['num_classes'])
+    P = np.full((T, C), np.nan, np.float32)
+    seq = pack['features'].compute_features(lm, raw['width'], raw['height'], ck['features'], raw['fps'])
+    seq = np.nan_to_num((seq - ck['mean']) / ck['std']).astype(np.float32)
+    valid = valid_of(lm)
+    half = MOTION_WINDOW // 2
+    xs, ms, ts = [], [], []
+    for t in range(T):
+        a, b = max(0, t - half), min(T, t + half + 1)
+        if not valid[a:b].any():
+            continue
+        x = np.zeros((MOTION_WINDOW, seq.shape[1]), np.float32)
+        x[:b - a] = seq[a:b]
+        mk = np.zeros(MOTION_WINDOW, bool)
+        mk[:b - a] = True
+        xs.append(x), ms.append(mk), ts.append(t)
+    with torch.no_grad():
+        for i in range(0, len(ts), 256):
+            P[ts[i:i + 256]] = torch.softmax(pack['net'](torch.from_numpy(np.stack(xs[i:i + 256])),
+                                                         torch.from_numpy(np.stack(ms[i:i + 256]))), 1).numpy()
+    S, sn = prob_summary(P, prefix)
+    return np.concatenate([P, S], 1), [f'{prefix}_p{c}' for c in range(C)] + sn
+
+
+def group_C2t(raw, cfg, ctx):
+    """動き5クラス（Transformer）：各フレームを中心とする15フレームの窓"""
+    return _motion_group(raw, cfg, 'motion_transformer', 'mot')
+
+
+def group_C2c(raw, cfg, ctx):
+    """動き5クラス（1D-CNN）：各フレームを中心とする15フレームの窓"""
+    return _motion_group(raw, cfg, 'motion_cnn', 'moc')
+
+
+def _char_mods(cfg):
+    return isolated_import(cfg['character_repo'], ['common', 'skeleton', 'features', 'models'])
+
+
+def _char_pack(cfg, key):
+    path = cfg[key]
+    if not exists(path):
+        raise RuntimeError(f'単体認識のモデル（config の {key}）が見つかりません')
+    k = ('ch', path)
+    if k not in _models:
+        import joblib
+        p = Path(path).expanduser()
+        if p.suffix == '.joblib':
+            _models[k] = {'type': 'svm', **joblib.load(p)}
+        else:
+            import torch
+            M = _char_mods(cfg)
+            d = torch.load(p, map_location='cpu', weights_only=False)
+            net = M['models'].build_model(d['model'], d['in_dim'], len(d['classes']))
+            net.load_state_dict(d['state_dict'])
+            net.eval()
+            d['net'], d['type'] = net, 'seq'
+            if 'S' in M['features'].parse_set(d['features']):          # 統一モデルは静止状態SVMの確率も入力にする
+                d['svm'] = joblib.load(p.parent / f"svm_{d['svm_features']}.joblib")
+            _models[k] = d
+    return _models[k]
+
+
+def _svm_probs(F, pack, blocks, valid):
+    feat = F.build(pack['features'], blocks)
+    p = np.full((len(feat), len(pack['classes'])), np.nan, np.float32)
+    if valid.any():
+        q = np.zeros((int(valid.sum()), len(pack['classes'])), np.float32)
+        q[:, pack['svm'].classes_] = pack['svm'].predict_proba(feat[valid])
+        p[valid] = q
+    return p
+
+
+def char_window(cfg):
+    """
+    動作指文字・統一モデルの窓の長さ = 学習データの文字区間（静止・動作が続く区間）の長さの中央値。
+    決め打ちせずにデータから決める（seg_data が cfg['char_window'] に入れる）
+    """
+    return int(cfg.get('char_window') or 15)
+
+
+def _seq_probs(F, pack, blocks, valid, win):
+    import torch
+    extra = None
+    if 'svm' in pack:                     # 統一モデル：静止状態SVMの確率も入力にする
+        extra = {'S': np.nan_to_num(_svm_probs(F, {'type': 'svm', **pack['svm']}, blocks, valid))}
+    seq = F.build(pack['features'], blocks, extra)
+    seq = np.nan_to_num((seq - pack['mean']) / pack['std']).astype(np.float32)
+    T = len(seq)
+    P = np.full((T, len(pack['classes'])), np.nan, np.float32)
+    half = win // 2
+    ts = [t for t in range(T) if valid[max(0, t - half):t + half + 1].any()]
+    with torch.no_grad():
+        for i in range(0, len(ts), 128):
+            chunk = ts[i:i + 128]
+            idx = np.clip(np.array(chunk)[:, None] + np.arange(-half, win - half)[None], 0, T - 1)
+            x = torch.from_numpy(seq[idx])
+            P[chunk] = torch.softmax(pack['net'](x, torch.ones(x.shape[:2], dtype=torch.bool)), 1).numpy()
+    return P
+
+
+class _modules_visible:
+    """fingerspelling-character の関数の中で後から import されるモジュール（skeleton など）を、使う間だけ見えるようにする"""
+
+    def __init__(self, mods):
+        self.mods = mods
+
+    def __enter__(self):
+        import sys
+        self.saved = {n: sys.modules.get(n) for n in self.mods}
+        sys.modules.update(self.mods)
+
+    def __exit__(self, *a):
+        import sys
+        for n, m in self.saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+
+def _char_all(raw, cfg, ctx):
+    if 'char_probs' in ctx:
+        return ctx['char_probs']
+    with _modules_visible(_char_mods(cfg)):
+        return _char_all_inner(raw, cfg, ctx)
+
+
+def _char_all_inner(raw, cfg, ctx):
+    M = _char_mods(cfg)
+    F = M['features']
+    packs = {k: _char_pack(cfg, k) for k in ('char_static', 'char_dynamic', 'char_unified')}
+    need = set()
+    for p in packs.values():
+        need |= set(F.parse_set(p['features'])) - {'S'}
+        if p['type'] == 'seq' and 'svm' in p:
+            need |= set(F.parse_set(p['svm']['features']))
+    lm, valid = raw['lm'], valid_of(raw['lm'])
+    blocks = F.compute_blocks(lm, raw['world'], raw['width'], raw['height'], need=tuple(need))
+    win = char_window(cfg)
+    out = {'static': _svm_probs(F, packs['char_static'], blocks, valid),
+           'dynamic': _seq_probs(F, packs['char_dynamic'], blocks, valid, win),
+           'unified': _seq_probs(F, packs['char_unified'], blocks, valid, win)}
+    ctx['char_probs'] = out
+    return out
+
+
+def group_C3(raw, cfg, ctx):
+    """単体認識の3モデル：それぞれ最大値・2位との差・エントロピー・確率の変化"""
+    cols, names = [], []
+    for k, P in _char_all(raw, cfg, ctx).items():
+        X, n = prob_summary(P, f'ch_{k}')
+        cols.append(X)
+        names += n
+    return np.concatenate(cols, 1), names
+
+
+def group_C3top(raw, cfg, ctx):
+    """単体認識の3モデルの 1〜5位の確率（大きい順）"""
+    cols, names = [], []
+    for k, P in _char_all(raw, cfg, ctx).items():
+        s = -np.sort(-np.nan_to_num(P, nan=np.nan), axis=1)[:, :5]
+        s[np.isnan(P).all(1)] = np.nan
+        cols.append(s.astype(np.float32))
+        names += [f'ch_{k}_top{i + 1}' for i in range(5)]
+    return np.concatenate(cols, 1), names
+
+
+# ================================================================ 一覧
+GROUPS = {'A': group_A, 'B1': group_B1, 'B2': group_B2, 'B3': group_B3, 'B4': group_B4, 'B6': group_B6, 'B7': group_B7,
+          'C1': group_C1, 'C2t': group_C2t, 'C2c': group_C2c, 'C3': group_C3, 'C3top': group_C3top}
+# B5（位置のガウス分布）は学習データで作るので seg_data.Featurizer が足す（B4 が必要）
+MODEL_FILES = {'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
+               'C3': ['char_static', 'char_dynamic', 'char_unified', 'char_window'],
+               'C3top': ['char_static', 'char_dynamic', 'char_unified', 'char_window']}
+
+
+def _tag(cfg, group):
+    parts = [inspect.getsource(GROUPS[group])]
+    for k in MODEL_FILES.get(group, []):
+        v = cfg.get(k)
+        if isinstance(v, str) and v and Path(v).expanduser().exists():
+            parts.append(f'{v}|{Path(v).expanduser().stat().st_mtime}')
+        else:
+            parts.append(str(v))
+    return hashlib.md5('|'.join(parts).encode()).hexdigest()[:10]
+
+
+def compute(raw, cfg, groups, key=None, refresh=False):
+    """{グループ: (X, 列名)}。key（動画の鍵）があれば cache/features/ に保存して使い回す"""
+    warnings.filterwarnings('ignore', message='All-NaN slice')
+    warnings.filterwarnings('ignore', message='Mean of empty slice')
+    warnings.filterwarnings('ignore', message='invalid value encountered')
+    unknown = [g for g in groups if g not in GROUPS]
+    if unknown:
+        raise KeyError(f'知らないグループ: {unknown}（{list(GROUPS)}）')
+    ctx, out = {}, {}
+    for g in [g for g in GROUPS if g in groups]:
+        path = CACHE_DIR / 'features' / f'{key}-{g}-{_tag(cfg, g)}.npz' if key else None
+        if path is not None and path.exists() and not refresh:
+            d = np.load(path)
+            out[g] = (d['X'], [str(n) for n in d['names']])
+            continue
+        X, names = GROUPS[g](raw, cfg, ctx)
+        out[g] = (X.astype(np.float32), names)
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(path, X=out[g][0], names=np.array(names))
+    return out

@@ -1,0 +1,9 @@
+numpy
+pandas
+opencv-python
+mediapipe
+torch
+scikit-learn
+joblib
+flask
+imageio-ffmpeg

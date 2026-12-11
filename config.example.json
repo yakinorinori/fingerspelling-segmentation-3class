@@ -1,0 +1,25 @@
+{
+ "video_dirs": [
+  "../../Fingerspelling/Video/単語分割/指文字単語学習"
+ ],
+ "annotation_csv": "../Fingerspelling-word-division/skeleton/annotation_output/training_data.csv",
+ "eval_dirs": [
+  {
+   "name": "評価",
+   "path": "../../Fingerspelling/Video/単語分割/（評価用のフォルダ）"
+  }
+ ],
+ "handshape_dir": "../fingerspelling-handshape/手型モデル",
+ "handshape_model": "../fingerspelling-handshape/手型モデル/skeleton_models/best_skeleton_7class_svm_model.pkl",
+ "handshape_scaler": "../fingerspelling-handshape/手型モデル/skeleton_models/skeleton_svm_scaler.pkl",
+ "motion_repo": "../fingerspelling-motion",
+ "motion_transformer": "../fingerspelling-motion/results/models/transformer_base+A.pt",
+ "motion_cnn": "../fingerspelling-motion/results/models/cnn_base+A.pt",
+ "character_repo": "../fingerspelling-character",
+ "char_static": "../fingerspelling-character/results/models/svm_H3+O.joblib",
+ "char_dynamic": "../fingerspelling-character/results/models/dynamic_transformer_H3+O+M.pt",
+ "char_unified": "../fingerspelling-character/results/models/unified_transformer_H3+O+M+S.pt",
+ "flip": false,
+ "hand_task": "",
+ "pose_task": ""
+}
