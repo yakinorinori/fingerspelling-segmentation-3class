@@ -3,8 +3,10 @@
 遷移／静止／動作 の3クラス分類（Transformer）を、比較実験の条件ごとに学習する
 
 ラベル: アノテーションツールの training_data.csv（フレームごとに 0 遷移 / 1 静止 / 2 動作）
-分け方: 動画をランダムに 学習 と 検証（--val、既定 2割）に分ける（人ごとの分け方は後で足す）。
-        検証の損失が一番小さかったエポックのモデルを使う
+分け方: 既定はすべての動画で学習する（--val 0。評価は評価ツールで動画を見て行う）。
+        スコアは学習に使った動画そのもので出す（学習データでのスコア。初めて見る動画より高めに出る）。
+        エポック数は --epochs（既定 20：2割を検証に分けた学習で、検証の損失が一番小さかったのが 15〜20 エポックだったため）
+        --val 0.2 などにすると、動画をランダムに学習と検証に分け、検証の損失が一番小さかったエポックのモデルを使う
 保存  : models/<条件>.pt（評価ツール・segment.py が使う）。長さの分布（文字区間の切り方）も学習データから求めて一緒に保存
 検証の動画での指標（results/<日時>/summary.csv は平均と標準偏差、runs.csv は1回ずつ）:
   frame_acc / macro_f1 / f1_遷移・静止・動作   フレームごとの3クラス
@@ -13,10 +15,10 @@
   split_ok_hsmm / split_ok_argmax              数が同じで、すべての文字区間がアノテーションと半分以上重なった動画の割合
 
 使い方:
-  python train.py                       # すべての条件（conditions.py）
+  python train.py                       # すべての条件（conditions.py）。すべての動画で学習し、学習データでのスコアを出す
   python train.py --conditions c1,c3,c4  # 一部の条件
-  python train.py --final               # 検証で決めたエポック数で、全データで学習し直して保存
-  python train.py --repeats 5           # 分け方を変えて5回（平均 ± 標準偏差。条件の差がばらつきより大きいか確かめる）
+  python train.py --val 0.2 --final     # 検証で決めたエポック数で、全データで学習し直して保存
+  python train.py --val 0.2 --repeats 5 # 2割を検証に分け、分け方を変えて5回（平均 ± 標準偏差）
 """
 import argparse
 import json
@@ -75,13 +77,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--config', default=None)
     ap.add_argument('--conditions', default='all')
-    ap.add_argument('--val', type=float, default=0.2, help='検証に使う動画の割合')
-    ap.add_argument('--epochs', type=int, default=60)
+    ap.add_argument('--val', type=float, default=0.0, help='検証に使う動画の割合（既定 0 = すべて学習に使う）')
+    ap.add_argument('--epochs', type=int, default=20)
     ap.add_argument('--lr', type=float, default=3e-4)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--repeats', type=int, default=1,
                     help='学習・検証の分け方を変えて何回くり返すか（平均とばらつきを出す。モデルは1回目のものを保存）')
-    ap.add_argument('--final', action='store_true', help='検証で決めたエポック数で全データで学習し直して保存')
+    ap.add_argument('--final', action='store_true', help='（--val を使うとき）検証で決めたエポック数で全データで学習し直して保存')
     ap.add_argument('--refresh', action='store_true', help='骨格と特徴量を計算し直す')
     args = ap.parse_args()
 
@@ -100,7 +102,11 @@ def main():
     out = config.RESULT_DIR / stamp
     out.mkdir(parents=True, exist_ok=True)
     rows, per_video, splits = [], [], []
-    n_val = max(1, int(round(len(items) * args.val)))
+    n_val = int(round(len(items) * args.val)) if args.val > 0 else 0
+    all_train = n_val == 0
+    if all_train and args.repeats > 1:
+        print('すべて学習に使うとき（--val 0）は分け方が無いので、--repeats は 1 回にします')
+        args.repeats = 1
     for rep in range(args.repeats):
         seed = args.seed + rep
         order = np.random.default_rng(seed).permutation(len(items))
@@ -109,16 +115,21 @@ def main():
         splits.append({'seed': seed, 'val': [it['name'] for it in va]})
         dur_tr = D.fit_durations([it['labels'] for it in tr])
         head = f'【{rep + 1}/{args.repeats} 回目（seed {seed}）】' if args.repeats > 1 else ''
-        print(f'{head}学習 {len(tr)} 本 / 検証 {len(va)} 本\n')
+        print(f'{head}学習 {len(tr)} 本 / ' + ('検証なし（スコアは学習に使った動画で出す）' if all_train else f'検証 {len(va)} 本') + '\n')
         for cond in conds:
             title = C.CONDITIONS[cond]['title']
             print(f'■ {title}（{cond}）')
             t0 = time.time()
             feat = Featurizer(C.CONDITIONS[cond]['groups']).fit(tr)
             Xtr, Xva = [feat.transform(it) for it in tr], [feat.transform(it) for it in va]
-            net, best_ep = train_model(Xtr, [it['labels'] for it in tr], Xva, [it['labels'] for it in va],
-                                       epochs=args.epochs, lr=args.lr, seed=seed, log=print)
-            sm, df = evaluate(va, [predict(net, x) for x in Xva], dur_tr)
+            if all_train:
+                net, best_ep = train_model(Xtr, [it['labels'] for it in tr], epochs=args.epochs, lr=args.lr,
+                                           seed=seed, log=print)
+                sm, df = evaluate(tr, [predict(net, x) for x in Xtr], dur_tr)      # 学習データでのスコア
+            else:
+                net, best_ep = train_model(Xtr, [it['labels'] for it in tr], Xva, [it['labels'] for it in va],
+                                           epochs=args.epochs, lr=args.lr, seed=seed, log=print)
+                sm, df = evaluate(va, [predict(net, x) for x in Xva], dur_tr)
             r = {'repeat': rep + 1, 'seed': seed, 'condition': cond, 'title': title, 'dims': len(feat.names),
                  'best_epoch': best_ep, **sm, 'sec': round(time.time() - t0, 1)}
             rows.append(r)
@@ -130,13 +141,14 @@ def main():
                 print()
                 continue
             dur, model_items = dur_tr, tr
-            if args.final:
+            if args.final and not all_train:
                 feat = Featurizer(C.CONDITIONS[cond]['groups']).fit(items)
                 net, _ = train_model([feat.transform(it) for it in items], [it['labels'] for it in items],
                                      epochs=best_ep, lr=args.lr, seed=seed)
                 dur, model_items = D.fit_durations([it['labels'] for it in items]), items
             p = seg_model.save(cond, net, feat, dur, cfg, {'trained_at': stamp, 'videos': len(model_items),
-                                                           'val': {k: r[k] for k in SHOW}, 'title': title})
+                                                           'val': {k: r[k] for k in SHOW}, 'score_on': 'train' if all_train else 'val',
+                                                           'title': title})
             print(f'   保存: {p}\n')
 
     df = pd.DataFrame(rows)
@@ -149,7 +161,8 @@ def main():
     agg.to_csv(out / 'summary.csv', encoding='utf-8-sig')
     (out / 'settings.json').write_text(json.dumps({'args': vars(args), 'splits': splits}, ensure_ascii=False, indent=1))
     many = args.repeats > 1
-    print(f'=== 検証の動画での結果（{args.repeats} 回の平均' + (' ± 標準偏差' if many else '') + '）===')
+    where = '学習に使った動画（学習データでのスコア）' if all_train else '検証の動画'
+    print(f'=== {where}での結果（{args.repeats} 回の平均' + (' ± 標準偏差' if many else '') + '）===')
     show = pd.DataFrame({'dims': agg['dims']})
     for m in SHOW:
         show[m] = [f'{a:.3f}' + (f'±{b:.3f}' if many else '') for a, b in zip(agg[f'{m}_mean'], agg[f'{m}_std'].fillna(0))]

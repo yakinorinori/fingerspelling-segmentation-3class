@@ -230,6 +230,7 @@ def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=512
     for ep in range(epochs):
         net.train()
         order = rng.permutation(len(Xs))
+        tl, tn = 0.0, 0
         for i in range(0, len(order), batch):
             xb, yb, pad = _batch(Xs, ys, order[i:i + batch], crop, rng)
             out = net(xb.to(dev), pad.to(dev))
@@ -239,6 +240,10 @@ def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=512
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             opt.step()
             sched.step()
+            tl += loss.item() * len(xb)
+            tn += len(xb)
+        if Xv is None and log and (ep + 1) % 5 == 0:
+            log(f'      epoch {ep + 1}/{epochs}  学習の損失 {tl / max(1, tn):.3f}')
         if Xv is not None:
             vl = 0.0
             net.eval()
