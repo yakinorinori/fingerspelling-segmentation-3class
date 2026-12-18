@@ -54,6 +54,17 @@
 | c6_no_location | c5 から B4・B5 | 体に対する位置とガウス分布の効き方 |
 | c7_no_direction | c5 から B3 | 手の向きの効き方 |
 
+### 既存手法（比べるため。`legacy.py`）
+
+評価ツールには、学習した条件に加えて既存手法も並ぶ（モデルが見つかったものだけ）。Fingerspelling-word-division のコードとモデルをそのまま使い、元の決め打ちの数字のまま切る。
+
+| 条件 | 方法 |
+|---|---|
+| old_3class | `eval_transformer.py` と `best_model.pth`：5フレームずつ 静止/動作/遷移 に分類し、遷移以外が続く区間を1文字とする |
+| old_2class | `Transformer_Between_main.py` と `hand_sign_boundary_classifier.pth`：遷移らしさのスコアが 0.46 未満の区間の前後を2フレームずつ削り、10フレーム以上残った区間を1文字とする（`hand.pickle` が必要） |
+
+場所は Fingerspelling-word-division を同じ並びから探す。違うときは config.json の `word_division_repo`・`old3_model`・`old2_model`・`old2_svm` に書く。
+
 ## 切り方（`seg_decode.py`）：閾値や最短の長さを決め打ちしない
 
 - 動画を「（最初の遷移）→ 文字 → 遷移 → 文字 → … →（最後の遷移）」の並びとして、最ももっともらしい並びを選ぶ（隠れセミマルコフモデルのビタビ復号）。

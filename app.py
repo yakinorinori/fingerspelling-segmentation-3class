@@ -26,7 +26,6 @@ import config
 import landmarks as LM
 import seg_model
 import segment as SG
-from conditions import CONDITIONS
 
 app = Flask(__name__)
 EVAL_DIR = config.RESULT_DIR / 'eval'
@@ -141,17 +140,16 @@ def api_settings():
 @app.route('/api/conditions')
 def api_conditions():
     out = []
-    for c in seg_model.available():
-        info = seg_model.load(c)['info']
-        out.append({'key': c, 'title': CONDITIONS.get(c, {}).get('title', info.get('title', c)),
-                    'val': info.get('val'), 'trained_at': info.get('trained_at')})
+    for c in seg_model.all_conditions():
+        info = {} if c.startswith('old_') else seg_model.load(c)['info']
+        out.append({'key': c, 'title': seg_model.title_of(c), 'val': info.get('val'), 'trained_at': info.get('trained_at')})
     return jsonify(out)
 
 
 @app.route('/api/videos')
 def api_videos():
     j = read_judgments()
-    conds = seg_model.available()
+    conds = seg_model.all_conditions()
     out = []
     for vid, p, folder in list_videos():
         done = [c for c in conds if (vid, c) in j]
@@ -164,7 +162,7 @@ def api_segment():
     """動画1本 × 条件1つを切る（保存してあればすぐ返す）"""
     vid, cond = request.json.get('video'), request.json.get('condition')
     path = resolve(vid)
-    if path is None or cond not in seg_model.available():
+    if path is None or cond not in seg_model.all_conditions():
         return jsonify({'error': '動画か条件が見つかりません'}), 404
     try:
         with run_lock:
@@ -198,11 +196,11 @@ def api_summary():
     folder = request.args.get('folder', '')
     ids = {vid for vid, _, f in list_videos() if not folder or f == folder}
     out = []
-    for c in seg_model.available():
+    for c in seg_model.all_conditions():
         rows = [r for (v, cc), r in j.items() if cc == c and v in ids]
         n = len(rows)
         cnt = {k: sum(r['judgment'] == k for r in rows) for k in JUDGMENTS}
-        out.append({'condition': c, 'title': CONDITIONS.get(c, {}).get('title', c), 'judged': n, 'videos': len(ids),
+        out.append({'condition': c, 'title': seg_model.title_of(c), 'judged': n, 'videos': len(ids),
                     **{k: cnt[k] for k in JUDGMENTS}, 'ok_rate': cnt['ok'] / n if n else None})
     return jsonify(out)
 
@@ -225,4 +223,6 @@ if __name__ == '__main__':
     print(config.show(config.load()))
     print('評価用のフォルダ: ' + (', '.join(f"{d['name']}={d['path']}" for d in eval_dirs()) or 'まだありません（画面の ⚙設定 で登録）'))
     print(f'学習済みの条件: {", ".join(seg_model.available()) or "まだありません（python train.py）"}')
+    import legacy
+    print(f'既存手法: {", ".join(legacy.available(config.load())) or "見つかりません（config.json の word_division_repo・old3_model・old2_model）"}')
     app.run(host='127.0.0.1', port=5010, debug=False, threaded=True)

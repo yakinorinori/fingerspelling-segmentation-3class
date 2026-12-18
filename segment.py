@@ -3,7 +3,7 @@
 評価用の動画を、条件ごとのモデルで文字区間に分け、遷移区間で切って1文字ずつの動画にする
 
 使い方:
-  python segment.py --dir 評価用のフォルダ                 # 学習済みのすべての条件（models/*.pt）
+  python segment.py --dir 評価用のフォルダ                 # 学習済みのすべての条件（models/*.pt）と既存手法（legacy.py）
   python segment.py --dir 評価用のフォルダ --conditions c1,c5
   （評価ツール app.py からも、開いた動画を同じ関数で切る）
 
@@ -21,6 +21,7 @@ import numpy as np
 
 import config
 import landmarks as LM
+import legacy
 import seg_model
 
 SEG_DIR = config.RESULT_DIR / 'segments'
@@ -76,11 +77,17 @@ def seg_path(cond, video):
 def run(video, cond, cfg=None, force=False):
     """1本 × 1条件。結果は保存して使い回す（モデルか動画が新しくなったら作り直す）"""
     video = Path(video)
+    cfg = cfg or config.load()
     sp = seg_path(cond, video)
-    mp = seg_model.model_path(cond)
+    old = cond in legacy.LEGACY
+    mp = legacy.model_file(cond, cfg) if old else seg_model.model_path(cond)
     if sp.exists() and not force and sp.stat().st_mtime > max(mp.stat().st_mtime, video.stat().st_mtime):
         return json.loads(sp.read_text(encoding='utf-8'))
-    r = seg_model.segment_video(video, cond, cfg)
+    if old:                                   # 既存手法：遷移らしさを probs の1列目に入れる（タイムラインの線）
+        r = legacy.segment_video(video, cond, cfg)
+        r['probs'], r['scale'] = np.asarray(r['gap'], float)[:, None], None
+    else:
+        r = seg_model.segment_video(video, cond, cfg)
     clips = cut_clips(video, r['segments'], r['fps'], CLIP_DIR / cond / LM.norm(video.stem))
     out = {'video': str(video), 'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
            'scale': r['scale'], 'clips': [p.name for p in clips], 'probs': np.round(r['probs'], 3).tolist()}
@@ -103,7 +110,7 @@ def main():
     videos += sorted(LM.index_videos(dirs).values())
     if not videos:
         raise SystemExit('動画を指定してください（--dir か、config.json の eval_dirs）')
-    conds = [c.strip() for c in args.conditions.split(',') if c.strip()] or seg_model.available()
+    conds = [c.strip() for c in args.conditions.split(',') if c.strip()] or seg_model.all_conditions(cfg)
     for v in videos:
         for c in conds:
             r = run(v, c, cfg, args.force)

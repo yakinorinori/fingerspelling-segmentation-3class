@@ -45,7 +45,27 @@ def load(cond_or_path):
 
 
 def available():
+    """学習済みの条件（models/*.pt）"""
     return sorted(p.stem for p in config.MODEL_DIR.glob('*.pt')) if config.MODEL_DIR.is_dir() else []
+
+
+def all_conditions(cfg=None):
+    """評価で並べる条件：学習済みの条件 ＋ 比べるための既存手法（legacy.py。モデルが見つかったものだけ）"""
+    import legacy
+    return available() + legacy.available(cfg or config.load())
+
+
+def title_of(cond):
+    import legacy
+    from conditions import CONDITIONS
+    if cond in legacy.LEGACY:
+        return legacy.LEGACY[cond]['title']
+    if cond in CONDITIONS:
+        return CONDITIONS[cond]['title']
+    try:
+        return load(cond)['info'].get('title', cond)
+    except Exception:
+        return cond
 
 
 def segment_video(video, cond, cfg=None):

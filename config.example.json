@@ -21,5 +21,9 @@
  "char_unified": "../fingerspelling-character/results/models/unified_transformer_H3+O+M+S.pt",
  "flip": false,
  "hand_task": "",
- "pose_task": ""
+ "pose_task": "",
+ "word_division_repo": "../Fingerspelling-word-division",
+ "old3_model": "../Fingerspelling-word-division/best_model.pth",
+ "old2_model": "../Fingerspelling-word-division/hand_sign_boundary_classifier.pth",
+ "old2_svm": "../../Fingerspelling/hand.pickle"
 }
