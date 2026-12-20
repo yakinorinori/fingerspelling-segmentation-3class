@@ -116,15 +116,11 @@ def add_recognition(out, video, cfg, sp):
         return out
     tag = _rec_tag(cfg)
     if out.get('recognized') and out.get('recognized_tag') == tag:
-        if 'existing' not in out['recognized']:          # 前に保存した結果には既存の組み合わせが無いので足す
-            out['recognized']['existing'] = CR.combine_existing(out['recognized'], out['segments'], out['probs'])
-            sp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
         return out
     raw = LM.load(video, cfg)
     cfg = dict(cfg)
     cfg.setdefault('char_window', 15)
     out['recognized'] = CR.recognize_segments(raw, cfg, out['segments'])
-    out['recognized']['existing'] = CR.combine_existing(out['recognized'], out['segments'], out['probs'])
     out['recognized_tag'] = tag
     sp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
     return out

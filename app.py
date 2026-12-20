@@ -205,7 +205,7 @@ def api_segment():
     return jsonify({'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
                     'scale': r['scale'], 'clips': [f'/clip/{cond}/{stem}/{c}' for c in r['clips']],
                     'p_gap': [p[0] for p in r['probs']], 'judgment': j,
-                    'recognized': {m: rec[m] for m in list(CR.MODELS) + list(CR.COMPARE) if m in rec} if rec else None,
+                    'recognized': {m: rec[m] for m in CR.MODELS if m in rec} if rec else None,
                     'top3': rec.get('top3') if rec else None,
                     'auto': CR.auto_judge(r, read_words().get(vid, ''))})
 

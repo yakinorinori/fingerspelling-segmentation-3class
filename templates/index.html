@@ -54,12 +54,13 @@
   .wordrow input.unsaved { background: #fff8e1; border-color: #f9a825; }
   .auto { margin-top: 8px; font-size: 12px; display: grid; gap: 3px; }
   .auto .row { display: flex; gap: 8px; align-items: center; }
-  .auto .lb { width: 92px; color: #555; }
+  .auto .lb { width: 190px; color: #555; }
   .badge { font-size: 11px; padding: 1px 6px; border-radius: 9px; color: #fff; }
   .badge.ok { background: #43a047; } .badge.ng { background: #e53935; } .badge.na { background: #9e9e9e; }
   .letters span { display: inline-block; min-width: 1.2em; text-align: center; font-size: 15px; border-radius: 3px; margin-right: 1px; }
   .letters .hit { background: #e8f5e9; } .letters .miss { background: #ffebee; color: #c62828; }
-  .clip .rl { font-size: 15px; color: #222; font-weight: bold; }
+  .clip .rl { font-size: 15px; color: #222; font-weight: bold; margin-right: 3px; }
+  .clip .rl small { font-size: 9px; color: #888; font-weight: normal; margin-right: 1px; }
   .clip .kind { font-size: 10px; color: #fff; background: #78909c; border-radius: 6px; padding: 0 4px; margin-left: 2px; }
   .hint { font-size: 11px; color: #777; line-height: 1.7; margin-top: 10px; }
   .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 50; align-items: center; justify-content: center; }
@@ -225,9 +226,11 @@ function renderCards() {
     if (r && r.error) body = `<div class="msg" style="color:#e53935">${esc(r.error)}</div>`;
     else if (r) {
       const j = r.judgment ? r.judgment.judgment : '';
-      const uni = r.recognized && r.recognized.unified, ex = r.recognized && r.recognized.existing;
+      const rr = r.recognized || {};
       body = `<div class="clips">${r.clips.map((u, k) => `<div class="clip" data-k="${k}"><video src="${u}" muted playsinline preload="metadata"
-                 onclick="this.paused ? this.play() : this.pause()"></video>${uni ? `<span class="rl" title="${esc(topText(r, k))}">統 ${esc(uni[k][0])}</span>　` : ''}${ex ? `<span class="rl" title="${esc(topText(r, k))}">既 ${esc(ex[k][0])}</span><span class="kind">${ex[k][2] === 'static' ? '静止' : '動作'}</span>` : ''}<br>${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
+                 onclick="this.paused ? this.play() : this.pause()"></video><span title="${esc(topText(r, k))}">${
+                 [['unified', '統'], ['static', '静'], ['dynamic', '動']].filter(([m]) => rr[m]).map(([m, t]) => `<span class="rl"><small>${t}</small>${esc(rr[m][k][0])}</span>`).join(' ')
+               }</span><br>${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
                  || '<div class="msg">文字区間が見つかりませんでした</div>'}</div>${autoHtml(r)}
         <div class="judge">${JKEYS.map((k, n) => `<button class="${k} ${j === k ? 'sel' : ''}" onclick="judge('${c}', '${k}')">${n + 1} ${JUDGMENTS[k]}</button>`).join('')}
           <input type="text" id="note_${c}" placeholder="メモ（どの文字が・どうずれたか など）" value="${esc(r.judgment ? r.judgment.note : '')}"
@@ -280,15 +283,30 @@ function autoHtml(r) {
   if (!rec) return '<div class="auto"><div class="msg">単体指文字の3モデルが見つからないので認識していません（config.json の char_*）</div></div>';
   const a = r.auto;
   const badge = ok => ok === null || ok === undefined ? '<span class="badge na">－</span>' : `<span class="badge ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</span>`;
+  const str = m => rec[m] ? rec[m].map(x => x[0]).join('') : '';
+  const accTxt = j => `<span class="msg">文字の正解率 ${Math.round(j.char_acc * 100)}%${j.target !== a.word ? `（正解の並び「${esc(j.target)}」）` : ''}</span>`;
   let h = '<div class="auto">';
   h += `<div class="row"><span class="lb">切り方（自動）</span>${a ? badge(a.cut_ok) : badge(null)}
         <span class="msg">${a ? `${a.clips} 本 ／ 正解「${esc(a.word)}」${[...a.word].length} 文字` + (a.cut_ok ? (a.repeats > 1 ? `（${a.repeats} 回の繰り返し）` : '') : '') : '正解の単語を入れると判定します'}</span></div>`;
-  for (const [m, name] of Object.entries(MODELS)) {
-    if (!rec[m]) continue;
-    const s = rec[m].map(x => x[0]).join(''), j = a && a.models[m];
-    h += `<div class="row"><span class="lb">${esc(name)}</span>${j ? badge(j.ok) : badge(null)}
-          <span class="letters">${lettersHtml(s, j ? j.target : '')}</span>
-          ${j ? `<span class="msg">文字の正解率 ${Math.round(j.char_acc * 100)}%${j.target !== a.word ? `（正解の並び「${esc(j.target)}」）` : ''}</span>` : ''}</div>`;
+  // 統一モデル
+  if (rec.unified) {
+    const j = a && a.models.unified;
+    h += `<div class="row"><span class="lb">統一モデル</span>${j ? badge(j.ok) : badge(null)}
+          <span class="letters">${lettersHtml(str('unified'), j ? j.target : '')}</span>${j ? accTxt(j) : ''}</div>`;
+  }
+  // 既存（静止状態SVM＋動作指文字）：正解の単語を区間ごとにどちらかの結果で作れれば ○（その単語を採用）、作れなければ両方を出す
+  if (rec.static && rec.dynamic) {
+    const j = a && a.models.existing;
+    if (j && j.ok) {
+      h += `<div class="row"><span class="lb">既存（静止SVM＋動作指文字）</span>${badge(true)}
+            <span class="letters">${[...j.target].map((ch, i) => `<span class="hit" title="${j.pick[i] === 'static' ? '静止状態SVM' : '動作指文字'}">${esc(ch)}<sub style="font-size:9px;color:#666">${j.pick[i] === 'static' ? '静' : '動'}</sub></span>`).join('')}</span>
+            ${accTxt(j)}</div>`;
+    } else {
+      h += `<div class="row"><span class="lb">既存（静止SVM＋動作指文字）</span>${j ? badge(false) : badge(null)}
+            <span class="msg">${j ? 'どちらの結果を選んでも正解の単語を作れません' : '正解の単語を入れると判定します'}</span>${j ? accTxt(j) : ''}</div>`;
+      h += `<div class="row"><span class="lb" style="padding-left:12px">　静止状態SVM</span><span class="letters">${lettersHtml(str('static'), j ? j.target : '')}</span></div>`;
+      h += `<div class="row"><span class="lb" style="padding-left:12px">　動作指文字</span><span class="letters">${lettersHtml(str('dynamic'), j ? j.target : '')}</span></div>`;
+    }
   }
   return h + '</div>';
 }

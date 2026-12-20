@@ -25,8 +25,9 @@ MODELS = {'static': ('char_static', '静止状態SVM'), 'dynamic': ('char_dynami
           'unified': ('char_unified', '統一モデル')}
 # 比べる認識方法（画面・集計に出すもの）
 #   unified   統一モデル：1つのモデルで静止・動作の指文字を認識
-#   existing  既存の組み合わせ：区間ごとに、3クラスの出力で静止が多ければ静止状態SVM、動作が多ければ動作指文字モデル
-#             （単語には静止の文字と動作の文字が混ざるので、それぞれのモデルだけでは単語にならない）
+#   existing  既存（静止状態SVM＋動作指文字）：区間ごとに2つのモデルの結果を出し、
+#             正解の単語（の繰り返し）を、区間ごとにどちらかの結果を選んで作れれば ○（その単語を採用）、
+#             作れなければ両方の結果をそのまま出す
 COMPARE = {'unified': '統一モデル', 'existing': '既存（静止SVM＋動作指文字）'}
 
 
@@ -93,25 +94,6 @@ def recognize_segments(raw, cfg, segs):
     return out
 
 
-def combine_existing(rec, segs, probs):
-    """
-    既存の組み合わせ：区間ごとに、3クラスの出力（probs の列 1 静止・2 動作）の和で静止と動作のどちらが多いかを見て、
-    静止なら静止状態SVM、動作なら動作指文字モデルの結果を使う → [[文字, 確率, 'static' か 'dynamic'], ...]
-    （3クラスの出力が無いときは、2つのモデルのうち確率の高い方）
-    """
-    P = np.asarray(probs, float)
-    out = []
-    for k, (a, b) in enumerate(segs):
-        s, d = rec['static'][k], rec['dynamic'][k]
-        if P.ndim == 2 and P.shape[1] >= 3 and b > a:
-            kind = 'static' if P[a:b, 1].sum() >= P[a:b, 2].sum() else 'dynamic'
-        else:
-            kind = 'static' if s[1] >= d[1] else 'dynamic'
-        x = s if kind == 'static' else d
-        out.append([x[0], x[1], kind])
-    return out
-
-
 # ---------------------------------------------------------------- 正解の単語
 KANA = re.compile(r'[ぁ-ゖァ-ヺー]+')
 
@@ -163,6 +145,27 @@ def judge_recognition(letters, word):
     return {'ok': s == target, 'char_acc': round(acc, 3), 'target': target, 'recognized': s}
 
 
+def judge_existing(static_letters, dynamic_letters, word):
+    """
+    既存（静止状態SVM＋動作指文字）の判定：区間ごとに2つのモデルのどちらかの文字を選んで、
+    正解の並び（単語 × k）を作れれば ○。文字の正解率は、区間ごとにどちらかが正解の文字なら当たりとして数える
+    """
+    word = norm_word(word)
+    if not word:
+        return None
+    n = len(static_letters)
+    k = max(1, int(round(n / len(word)))) if n else 1
+    target = word * k
+    # 正解の文字に合う方を選んだ並び（どちらも合わなければ静止状態SVMの文字）
+    chosen = ''.join(d if (s != t and d == t) else s for s, d, t in zip(static_letters, dynamic_letters, target))
+    chosen += ''.join(static_letters[len(target):])
+    ok = n == len(target) and all(s == t or d == t for s, d, t in zip(static_letters, dynamic_letters, target))
+    acc = max(0.0, 1 - edit_distance(chosen, target) / len(target))
+    return {'ok': ok, 'char_acc': round(acc, 3), 'target': target, 'recognized': target if ok else chosen,
+            'static': ''.join(static_letters), 'dynamic': ''.join(dynamic_letters),
+            'pick': ['dynamic' if (s != t and d == t) else 'static' for s, d, t in zip(static_letters, dynamic_letters, target)]}
+
+
 def auto_judge(seg_result, word):
     """1本 × 1条件の自動判定（正解の単語が無ければ None）"""
     word = norm_word(word)
@@ -171,10 +174,9 @@ def auto_judge(seg_result, word):
     n = len(seg_result.get('segments', []))
     ok, reps = judge_cut(n, word)
     out = {'word': word, 'clips': n, 'cut_ok': ok, 'repeats': reps, 'models': {}}
-    rec = dict(seg_result.get('recognized') or {})
-    if rec and 'existing' not in rec and 'static' in rec and 'dynamic' in rec:
-        rec['existing'] = combine_existing(rec, seg_result['segments'], seg_result.get('probs', []))
-    for m in COMPARE:
-        if m in rec:
-            out['models'][m] = judge_recognition([x[0] for x in rec[m]], word)
+    rec = seg_result.get('recognized') or {}
+    if 'unified' in rec:
+        out['models']['unified'] = judge_recognition([x[0] for x in rec['unified']], word)
+    if 'static' in rec and 'dynamic' in rec:
+        out['models']['existing'] = judge_existing([x[0] for x in rec['static']], [x[0] for x in rec['dynamic']], word)
     return out
