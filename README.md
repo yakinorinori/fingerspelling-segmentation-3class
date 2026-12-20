@@ -61,9 +61,10 @@
 | 条件 | 方法 |
 |---|---|
 | old_3class | `eval_transformer.py` と `best_model.pth`：5フレームずつ 静止/動作/遷移 に分類し、遷移以外が続く区間を1文字とする |
-| old_2class | `Transformer_Between_main.py` と `hand_sign_boundary_classifier.pth`：遷移らしさのスコアが 0.46 未満の区間の前後を2フレームずつ削り、10フレーム以上残った区間を1文字とする（`hand.pickle` が必要） |
 
-場所は Fingerspelling-word-division を同じ並びから探す。違うときは config.json の `word_division_repo`・`old3_model`・`old2_model`・`old2_svm` に書く。
+場所は Fingerspelling-word-division を同じ並びから探す。違うときは config.json の `word_division_repo`・`old3_model` に書く。
+
+既存の2クラス（`Transformer_Between`）は比較から外した。学習のプログラム（`TransformerModel_Between.py`）が保存したモデルと、認識のプログラム（`Transformer_Between_main.py`）のモデルの形・特徴量が合わず、そのままでは動かないため（`legacy.py` にコードは残してある。`COMPARE` に足せば並ぶ）。新しい手法も、静止と動作を文字区間、遷移を遷移区間として切るので、文字区間／遷移区間の2クラスの見方は新しい手法の結果に含まれる。
 
 ## 切り方（`seg_decode.py`）：閾値や最短の長さを決め打ちしない
 

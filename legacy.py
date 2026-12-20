@@ -35,6 +35,9 @@ LEGACY = {
     'old_3class': {'title': '既存 3クラス（eval_transformer.py）', 'model_key': 'old3_model'},
     'old_2class': {'title': '既存 2クラス（Transformer_Between）', 'model_key': 'old2_model'},
 }
+# 評価ツールに並べる既存手法。old_2class は、学習のプログラム（TransformerModel_Between.py）が保存したモデルと
+# 認識のプログラム（Transformer_Between_main.py）のモデルの形・特徴量が合わず動かないので、比較から外す
+COMPARE = ['old_3class']
 _cache = {}
 
 
@@ -79,7 +82,7 @@ def legacy_defaults(cfg):
 
 def available(cfg):
     c = {**cfg, **legacy_defaults(cfg)}
-    return [k for k, v in LEGACY.items() if exists(c.get('word_division_repo')) and exists(c.get(v['model_key']))]
+    return [k for k in COMPARE if exists(c.get('word_division_repo')) and exists(c.get(LEGACY[k]['model_key']))]
 
 
 def model_file(cond, cfg):
