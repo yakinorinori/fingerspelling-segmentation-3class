@@ -12,6 +12,8 @@ from torch import nn
 import landmarks as LM
 import seg_features as SF
 
+CROP = 512          # 学習で切り出す長さ（長い動画の予測もこの長さの窓で行う）
+
 LABEL_NAMES = {0: '遷移', 1: '静止', 2: '動作'}
 
 
@@ -212,7 +214,7 @@ def _batch(Xs, ys, idx, crop, rng):
     return torch.from_numpy(xb), torch.from_numpy(yb), torch.from_numpy(pad)
 
 
-def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=512, seed=0, log=None):
+def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=CROP, seed=0, log=None):
     """
     学習 → (モデル, エポック数)。Xv/yv（検証の動画）があれば、検証の損失が一番小さかったエポックのモデルとその数を返す
     """
@@ -262,7 +264,25 @@ def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=512
     return net.cpu().eval(), best_ep
 
 
-def predict(net, X):
-    """→ (T,3) の確率"""
+def predict(net, X, win=CROP):
+    """
+    → (T,3) の確率。
+    学習は最大 CROP フレームの切り出しで行うので、それより長い動画（文章動画など）は CROP フレームの窓を半分ずつずらして
+    予測し、窓の中央ほど重くした重み（三角形）で平均する（学習と同じ長さで見る・長い動画でも位置符号が足りる）
+    """
+    T = len(X)
+    net.eval()
     with torch.no_grad():
-        return torch.softmax(net(torch.from_numpy(X[None])), -1)[0].numpy()
+        if T <= win:
+            return torch.softmax(net(torch.from_numpy(X[None])), -1)[0].numpy()
+        out = np.zeros((T, 3), np.float64)
+        wsum = np.zeros(T, np.float64)
+        w = np.minimum(np.arange(1, win + 1), np.arange(win, 0, -1)).astype(np.float64)   # 三角形の重み
+        starts = list(range(0, T - win + 1, win // 2))
+        if starts[-1] != T - win:
+            starts.append(T - win)
+        for a in starts:
+            p = torch.softmax(net(torch.from_numpy(X[None, a:a + win])), -1)[0].numpy()
+            out[a:a + win] += p * w[:, None]
+            wsum[a:a + win] += w
+        return (out / wsum[:, None]).astype(np.float32)
