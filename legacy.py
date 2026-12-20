@@ -38,6 +38,33 @@ LEGACY = {
 _cache = {}
 
 
+def hand_pickle_candidates(wd):
+    """hand.pickle を探す場所（Transformer_Between_main.py は「作業フォルダの1つ上」から読むので、その周り）"""
+    wd = Path(wd).expanduser()
+    out = []
+    for base in (wd.parent, wd.parent.parent, wd.parent.parent / 'Fingerspelling', wd):
+        out.append(base / 'hand.pickle')
+    for base in (wd.parent, wd.parent.parent / 'Fingerspelling-repos'):
+        out += [base / 'fingerspelling-svm' / 'SVM学習' / 'hand.pickle', base / 'fingerspelling-svm' / 'hand.pickle']
+    seen, uniq = set(), []
+    for p in out:
+        k = str(p.resolve()) if p.parent.exists() else str(p)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    return uniq
+
+
+def find_hand_pickle(configured, wd):
+    """config.json に書いた場所にあればそれ、無ければ周りを探す（見つからなければ書いた場所のまま返す）"""
+    if configured and Path(configured).expanduser().is_file():
+        return str(configured)
+    for p in hand_pickle_candidates(wd):
+        if p.is_file():
+            return str(p)
+    return str(configured or hand_pickle_candidates(wd)[0])
+
+
 def legacy_defaults(cfg):
     """場所が書かれていなければ、ほかのリポジトリと同じ並びから探す"""
     from config import _find
@@ -46,7 +73,7 @@ def legacy_defaults(cfg):
     if wd:
         out['old3_model'] = cfg.get('old3_model') or str(Path(wd) / 'best_model.pth')
         out['old2_model'] = cfg.get('old2_model') or str(Path(wd) / 'hand_sign_boundary_classifier.pth')
-        out['old2_svm'] = cfg.get('old2_svm') or str(Path(wd).parent / 'hand.pickle')
+        out['old2_svm'] = find_hand_pickle(cfg.get('old2_svm'), Path(wd))
     return out
 
 
@@ -178,7 +205,10 @@ def segment_old2(path, cfg):
     repo, model_path = Path(cfg['word_division_repo']).expanduser(), model_file('old_2class', cfg)
     svm = Path(cfg['old2_svm']).expanduser()
     if not svm.is_file():
-        raise RuntimeError(f'既存2クラスに使う hand.pickle が見つかりません: {svm}（config.json の old2_svm）')
+        places = '、'.join(str(p) for p in hand_pickle_candidates(cfg['word_division_repo']))
+        raise RuntimeError(f'既存2クラスに使う hand.pickle が見つかりません（探した場所: {places}）。'
+                           'ターミナルで find ~/Desktop/研究室 -name hand.pickle を実行して場所を確かめ、'
+                           'config.json の old2_svm に書いてください')
     with chdir(_work_dir(svm)):
         B = isolated_import(repo, ['Transformer_Between_main'])['Transformer_Between_main']
         key = ('old2', str(model_path), model_path.stat().st_mtime)

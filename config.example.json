@@ -25,5 +25,5 @@
  "word_division_repo": "../Fingerspelling-word-division",
  "old3_model": "../Fingerspelling-word-division/best_model.pth",
  "old2_model": "../Fingerspelling-word-division/hand_sign_boundary_classifier.pth",
- "old2_svm": "../../Fingerspelling/hand.pickle"
+ "old2_svm": ""
 }
