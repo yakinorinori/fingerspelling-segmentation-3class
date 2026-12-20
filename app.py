@@ -150,7 +150,7 @@ def playable(path):
 @app.route('/')
 def index():
     return render_template('index.html', judgments=JUDGMENTS, judgment_keys=list(JUDGMENTS),
-                           models={m: v[1] for m, v in CR.MODELS.items()})
+                           models=CR.COMPARE, all_models={m: v[1] for m, v in CR.MODELS.items()})
 
 
 @app.route('/api/settings', methods=['GET', 'PUT'])
@@ -205,7 +205,7 @@ def api_segment():
     return jsonify({'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
                     'scale': r['scale'], 'clips': [f'/clip/{cond}/{stem}/{c}' for c in r['clips']],
                     'p_gap': [p[0] for p in r['probs']], 'judgment': j,
-                    'recognized': {m: rec[m] for m in CR.MODELS if m in rec} if rec else None,
+                    'recognized': {m: rec[m] for m in list(CR.MODELS) + list(CR.COMPARE) if m in rec} if rec else None,
                     'top3': rec.get('top3') if rec else None,
                     'auto': CR.auto_judge(r, read_words().get(vid, ''))})
 
@@ -253,7 +253,7 @@ def api_summary():
                 autos.append(CR.auto_judge(json.loads(sp.read_text(encoding='utf-8')), words[vid]))
         a = {'auto_videos': len(autos),
              'cut_ok_rate': sum(x['cut_ok'] for x in autos) / len(autos) if autos else None}
-        for m in CR.MODELS:
+        for m in CR.COMPARE:
             xs = [x['models'][m] for x in autos if x['models'].get(m)]
             a[f'{m}_word_rate'] = sum(x['ok'] for x in xs) / len(xs) if xs else None
             a[f'{m}_char_acc'] = float(sum(x['char_acc'] for x in xs) / len(xs)) if xs else None

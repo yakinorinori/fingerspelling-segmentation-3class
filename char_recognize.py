@@ -23,6 +23,11 @@ import seg_features as SF
 
 MODELS = {'static': ('char_static', '静止状態SVM'), 'dynamic': ('char_dynamic', '動作指文字'),
           'unified': ('char_unified', '統一モデル')}
+# 比べる認識方法（画面・集計に出すもの）
+#   unified   統一モデル：1つのモデルで静止・動作の指文字を認識
+#   existing  既存の組み合わせ：区間ごとに、3クラスの出力で静止が多ければ静止状態SVM、動作が多ければ動作指文字モデル
+#             （単語には静止の文字と動作の文字が混ざるので、それぞれのモデルだけでは単語にならない）
+COMPARE = {'unified': '統一モデル', 'existing': '既存（静止SVM＋動作指文字）'}
 
 
 def available(cfg):
@@ -88,6 +93,25 @@ def recognize_segments(raw, cfg, segs):
     return out
 
 
+def combine_existing(rec, segs, probs):
+    """
+    既存の組み合わせ：区間ごとに、3クラスの出力（probs の列 1 静止・2 動作）の和で静止と動作のどちらが多いかを見て、
+    静止なら静止状態SVM、動作なら動作指文字モデルの結果を使う → [[文字, 確率, 'static' か 'dynamic'], ...]
+    （3クラスの出力が無いときは、2つのモデルのうち確率の高い方）
+    """
+    P = np.asarray(probs, float)
+    out = []
+    for k, (a, b) in enumerate(segs):
+        s, d = rec['static'][k], rec['dynamic'][k]
+        if P.ndim == 2 and P.shape[1] >= 3 and b > a:
+            kind = 'static' if P[a:b, 1].sum() >= P[a:b, 2].sum() else 'dynamic'
+        else:
+            kind = 'static' if s[1] >= d[1] else 'dynamic'
+        x = s if kind == 'static' else d
+        out.append([x[0], x[1], kind])
+    return out
+
+
 # ---------------------------------------------------------------- 正解の単語
 KANA = re.compile(r'[ぁ-ゖァ-ヺー]+')
 
@@ -147,8 +171,10 @@ def auto_judge(seg_result, word):
     n = len(seg_result.get('segments', []))
     ok, reps = judge_cut(n, word)
     out = {'word': word, 'clips': n, 'cut_ok': ok, 'repeats': reps, 'models': {}}
-    rec = seg_result.get('recognized') or {}
-    for m in MODELS:
+    rec = dict(seg_result.get('recognized') or {})
+    if rec and 'existing' not in rec and 'static' in rec and 'dynamic' in rec:
+        rec['existing'] = combine_existing(rec, seg_result['segments'], seg_result.get('probs', []))
+    for m in COMPARE:
         if m in rec:
             out['models'][m] = judge_recognition([x[0] for x in rec[m]], word)
     return out

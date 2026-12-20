@@ -60,6 +60,7 @@
   .letters span { display: inline-block; min-width: 1.2em; text-align: center; font-size: 15px; border-radius: 3px; margin-right: 1px; }
   .letters .hit { background: #e8f5e9; } .letters .miss { background: #ffebee; color: #c62828; }
   .clip .rl { font-size: 15px; color: #222; font-weight: bold; }
+  .clip .kind { font-size: 10px; color: #fff; background: #78909c; border-radius: 6px; padding: 0 4px; margin-left: 2px; }
   .hint { font-size: 11px; color: #777; line-height: 1.7; margin-top: 10px; }
   .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 50; align-items: center; justify-content: center; }
   .modal-bg.show { display: flex; }
@@ -142,7 +143,8 @@
 <script>
 const JUDGMENTS = {{ judgments | tojson }};
 const JKEYS = {{ judgment_keys | tojson }};
-const MODELS = {{ models | tojson }};          // 1〜4 のキーの順（正しく切れた・多く切れた・切れていない・ずれた）
+const MODELS = {{ models | tojson }};            // 比べる認識方法（統一モデル・既存の組み合わせ）
+const ALL_MODELS = {{ all_models | tojson }};    // 3モデル（上位3文字の表示）          // 1〜4 のキーの順（正しく切れた・多く切れた・切れていない・ずれた）
 const COLORS = ['#3d7be0', '#43a047', '#fb8c00', '#8e24aa', '#00897b', '#e53935', '#6d4c41', '#546e7a', '#c0ca33'];
 let videos = [], folders = [], conds = [], current = null, results = {}, order = [], active = 0, loading = false;
 const player = document.getElementById('player');
@@ -223,9 +225,9 @@ function renderCards() {
     if (r && r.error) body = `<div class="msg" style="color:#e53935">${esc(r.error)}</div>`;
     else if (r) {
       const j = r.judgment ? r.judgment.judgment : '';
-      const uni = r.recognized && r.recognized.unified;
+      const uni = r.recognized && r.recognized.unified, ex = r.recognized && r.recognized.existing;
       body = `<div class="clips">${r.clips.map((u, k) => `<div class="clip" data-k="${k}"><video src="${u}" muted playsinline preload="metadata"
-                 onclick="this.paused ? this.play() : this.pause()"></video>${uni ? `<span class="rl" title="${esc(topText(r, k))}">${esc(uni[k][0])}</span> ` : ''}${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
+                 onclick="this.paused ? this.play() : this.pause()"></video>${uni ? `<span class="rl" title="${esc(topText(r, k))}">統 ${esc(uni[k][0])}</span>　` : ''}${ex ? `<span class="rl" title="${esc(topText(r, k))}">既 ${esc(ex[k][0])}</span><span class="kind">${ex[k][2] === 'static' ? '静止' : '動作'}</span>` : ''}<br>${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
                  || '<div class="msg">文字区間が見つかりませんでした</div>'}</div>${autoHtml(r)}
         <div class="judge">${JKEYS.map((k, n) => `<button class="${k} ${j === k ? 'sel' : ''}" onclick="judge('${c}', '${k}')">${n + 1} ${JUDGMENTS[k]}</button>`).join('')}
           <input type="text" id="note_${c}" placeholder="メモ（どの文字が・どうずれたか など）" value="${esc(r.judgment ? r.judgment.note : '')}"
@@ -266,7 +268,7 @@ async function saveWord() {
 }
 function topText(r, k) {
   if (!r.top3) return '';
-  return Object.entries(MODELS).map(([m, name]) => r.top3[m] && r.top3[m][k] ?
+  return Object.entries(ALL_MODELS).map(([m, name]) => r.top3[m] && r.top3[m][k] ?
     `${name}: ` + r.top3[m][k].map(([c, p]) => `${c} ${Math.round(p * 100)}%`).join(' / ') : '').filter(Boolean).join('\n');
 }
 function lettersHtml(s, target) {

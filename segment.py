@@ -87,7 +87,10 @@ def run(video, cond, cfg=None, force=False):
         return add_recognition(out, video, cfg, sp)
     if old:                                   # 既存手法：遷移らしさを probs の1列目に入れる（タイムラインの線）
         r = legacy.segment_video(video, cond, cfg)
-        r['probs'], r['scale'] = np.asarray(r['gap'], float)[:, None], None
+        # 列は新しい手法とそろえる（0 遷移らしさ・1 静止・2 動作）。既存3クラスのラベルは 0 静止 / 1 動作 / 2 遷移
+        lab = np.asarray(r.get('labels', [2] * len(r['gap'])))
+        r['probs'] = np.stack([np.asarray(r['gap'], float), lab == 0, lab == 1], 1).astype(float)
+        r['scale'] = None
     else:
         r = seg_model.segment_video(video, cond, cfg)
     clips = cut_clips(video, r['segments'], r['fps'], CLIP_DIR / cond / LM.norm(video.stem))
@@ -113,11 +116,15 @@ def add_recognition(out, video, cfg, sp):
         return out
     tag = _rec_tag(cfg)
     if out.get('recognized') and out.get('recognized_tag') == tag:
+        if 'existing' not in out['recognized']:          # 前に保存した結果には既存の組み合わせが無いので足す
+            out['recognized']['existing'] = CR.combine_existing(out['recognized'], out['segments'], out['probs'])
+            sp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
         return out
     raw = LM.load(video, cfg)
     cfg = dict(cfg)
     cfg.setdefault('char_window', 15)
     out['recognized'] = CR.recognize_segments(raw, cfg, out['segments'])
+    out['recognized']['existing'] = CR.combine_existing(out['recognized'], out['segments'], out['probs'])
     out['recognized_tag'] = tag
     sp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
     return out

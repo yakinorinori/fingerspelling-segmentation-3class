@@ -180,7 +180,7 @@ def segment_old3(path, cfg):
         gap += [gap[-1]] * (n - len(gap))
     if not labels:
         labels, gap = [2] * n, [1.0] * n
-    return {'frames': n, 'fps': float(fps), 'segments': runs([l != 2 for l in labels]), 'gap': gap}
+    return {'frames': n, 'fps': float(fps), 'segments': runs([l != 2 for l in labels]), 'gap': gap, 'labels': labels}
 
 
 def _work_dir(svm):
