@@ -22,6 +22,7 @@ from pathlib import Path
 import cv2
 from flask import Flask, jsonify, render_template, request, send_file
 
+import char_recognize as CR
 import config
 import landmarks as LM
 import seg_model
@@ -30,6 +31,7 @@ import segment as SG
 app = Flask(__name__)
 EVAL_DIR = config.RESULT_DIR / 'eval'
 JUDGE_CSV = EVAL_DIR / 'judgments.csv'
+WORDS_CSV = EVAL_DIR / 'words.csv'
 PLAYBACK_DIR = config.CACHE_DIR / 'playback'
 JUDGMENTS = {'ok': '正しく切れた', 'over': '多く切れた', 'under': '切れていない', 'shift': 'ずれた'}
 BROWSER_CODECS = {'avc1', 'h264', 'x264', 'hev1', 'hvc1', 'vp09', 'av01'}
@@ -96,6 +98,29 @@ def write_judgment(row):
                 w.writerow({k: r.get(k, '') for k in cols})
 
 
+# ---------------------------------------------------------------- 正解の単語（動画ごとに1つ。繰り返す動画でも1つ）
+def read_words():
+    if not WORDS_CSV.exists():
+        return {}
+    with open(WORDS_CSV, encoding='utf-8-sig') as f:
+        return {r['video']: r['word'] for r in csv.DictReader(f) if r.get('word')}
+
+
+def write_word(video, word):
+    with csv_lock:
+        words = read_words()
+        if word:
+            words[video] = word
+        else:
+            words.pop(video, None)
+        EVAL_DIR.mkdir(parents=True, exist_ok=True)
+        with open(WORDS_CSV, 'w', newline='', encoding='utf-8-sig') as f:
+            w = csv.writer(f)
+            w.writerow(['video', 'word'])
+            for k in sorted(words):
+                w.writerow([k, words[k]])
+
+
 # ---------------------------------------------------------------- 再生用の変換
 def playable(path):
     cap = cv2.VideoCapture(str(path))
@@ -124,7 +149,8 @@ def playable(path):
 # ---------------------------------------------------------------- 画面と API
 @app.route('/')
 def index():
-    return render_template('index.html', judgments=JUDGMENTS, judgment_keys=list(JUDGMENTS))
+    return render_template('index.html', judgments=JUDGMENTS, judgment_keys=list(JUDGMENTS),
+                           models={m: v[1] for m, v in CR.MODELS.items()})
 
 
 @app.route('/api/settings', methods=['GET', 'PUT'])
@@ -149,11 +175,13 @@ def api_conditions():
 @app.route('/api/videos')
 def api_videos():
     j = read_judgments()
+    words = read_words()
     conds = seg_model.all_conditions()
     out = []
     for vid, p, folder in list_videos():
         done = [c for c in conds if (vid, c) in j]
-        out.append({'id': vid, 'name': p.name, 'folder': folder, 'judged': len(done), 'conditions': len(conds)})
+        out.append({'id': vid, 'name': p.name, 'folder': folder, 'judged': len(done), 'conditions': len(conds),
+                    'word': words.get(vid, ''), 'candidate': CR.candidate_word(vid)})
     return jsonify({'videos': out, 'folders': [d['name'] for d in eval_dirs()]})
 
 
@@ -173,9 +201,24 @@ def api_segment():
         return jsonify({'error': f'{type(e).__name__}: {e}'}), 500
     stem = LM.norm(path.stem)
     j = read_judgments().get((vid, cond))
+    rec = r.get('recognized')
     return jsonify({'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
                     'scale': r['scale'], 'clips': [f'/clip/{cond}/{stem}/{c}' for c in r['clips']],
-                    'p_gap': [p[0] for p in r['probs']], 'judgment': j})
+                    'p_gap': [p[0] for p in r['probs']], 'judgment': j,
+                    'recognized': {m: rec[m] for m in CR.MODELS if m in rec} if rec else None,
+                    'top3': rec.get('top3') if rec else None,
+                    'auto': CR.auto_judge(r, read_words().get(vid, ''))})
+
+
+@app.route('/api/word', methods=['PUT'])
+def api_word():
+    """正解の単語を保存（空なら消す）"""
+    d = request.json or {}
+    if resolve(d.get('video')) is None:
+        return jsonify({'error': '動画が見つかりません'}), 404
+    word = CR.norm_word(d.get('word', ''))
+    write_word(d['video'], word)
+    return jsonify({'ok': True, 'word': word})
 
 
 @app.route('/api/judge', methods=['POST'])
@@ -193,15 +236,29 @@ def api_judge():
 def api_summary():
     """条件ごとの判定の数と割合（judgments.csv から）"""
     j = read_judgments()
+    words = read_words()
     folder = request.args.get('folder', '')
-    ids = {vid for vid, _, f in list_videos() if not folder or f == folder}
+    vids = [(vid, p) for vid, p, f in list_videos() if not folder or f == folder]
+    ids = {vid for vid, _ in vids}
     out = []
     for c in seg_model.all_conditions():
         rows = [r for (v, cc), r in j.items() if cc == c and v in ids]
         n = len(rows)
         cnt = {k: sum(r['judgment'] == k for r in rows) for k in JUDGMENTS}
+        # 自動の判定（正解の単語があり、切った結果が保存してある動画）
+        autos = []
+        for vid, p in vids:
+            sp = SG.seg_path(c, p)
+            if words.get(vid) and sp.exists():
+                autos.append(CR.auto_judge(json.loads(sp.read_text(encoding='utf-8')), words[vid]))
+        a = {'auto_videos': len(autos),
+             'cut_ok_rate': sum(x['cut_ok'] for x in autos) / len(autos) if autos else None}
+        for m in CR.MODELS:
+            xs = [x['models'][m] for x in autos if x['models'].get(m)]
+            a[f'{m}_word_rate'] = sum(x['ok'] for x in xs) / len(xs) if xs else None
+            a[f'{m}_char_acc'] = float(sum(x['char_acc'] for x in xs) / len(xs)) if xs else None
         out.append({'condition': c, 'title': seg_model.title_of(c), 'judged': n, 'videos': len(ids),
-                    **{k: cnt[k] for k in JUDGMENTS}, 'ok_rate': cnt['ok'] / n if n else None})
+                    **{k: cnt[k] for k in JUDGMENTS}, 'ok_rate': cnt['ok'] / n if n else None, **a})
     return jsonify(out)
 
 

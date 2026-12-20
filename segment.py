@@ -19,6 +19,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import char_recognize as CR
 import config
 import landmarks as LM
 import legacy
@@ -82,7 +83,8 @@ def run(video, cond, cfg=None, force=False):
     old = cond in legacy.LEGACY
     mp = legacy.model_file(cond, cfg) if old else seg_model.model_path(cond)
     if sp.exists() and not force and sp.stat().st_mtime > max(mp.stat().st_mtime, video.stat().st_mtime):
-        return json.loads(sp.read_text(encoding='utf-8'))
+        out = json.loads(sp.read_text(encoding='utf-8'))
+        return add_recognition(out, video, cfg, sp)
     if old:                                   # 既存手法：遷移らしさを probs の1列目に入れる（タイムラインの線）
         r = legacy.segment_video(video, cond, cfg)
         r['probs'], r['scale'] = np.asarray(r['gap'], float)[:, None], None
@@ -92,6 +94,31 @@ def run(video, cond, cfg=None, force=False):
     out = {'video': str(video), 'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
            'scale': r['scale'], 'clips': [p.name for p in clips], 'probs': np.round(r['probs'], 3).tolist()}
     sp.parent.mkdir(parents=True, exist_ok=True)
+    sp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
+    return add_recognition(out, video, cfg, sp)
+
+
+def _rec_tag(cfg):
+    tags = []
+    for k, _ in CR.MODELS.values():
+        p = Path(cfg.get(k) or '').expanduser()
+        tags.append(f'{p}|{p.stat().st_mtime}' if cfg.get(k) and p.exists() else 'none')
+    return '|'.join(tags)
+
+
+def add_recognition(out, video, cfg, sp):
+    """切った区間ごとに単体指文字の3モデルで認識して保存する（モデルが変わったら認識し直す）"""
+    if not CR.available(cfg):
+        out.setdefault('recognized', None)
+        return out
+    tag = _rec_tag(cfg)
+    if out.get('recognized') and out.get('recognized_tag') == tag:
+        return out
+    raw = LM.load(video, cfg)
+    cfg = dict(cfg)
+    cfg.setdefault('char_window', 15)
+    out['recognized'] = CR.recognize_segments(raw, cfg, out['segments'])
+    out['recognized_tag'] = tag
     sp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
     return out
 
@@ -114,7 +141,9 @@ def main():
     for v in videos:
         for c in conds:
             r = run(v, c, cfg, args.force)
-            print(f'{v.name} [{c}]: {len(r["segments"])} 本に切った  {r["segments"]}')
+            rec = r.get('recognized') or {}
+            words = '  '.join(f'{CR.MODELS[m][1]}「{"".join(x[0] for x in rec[m])}」' for m in CR.MODELS if m in rec)
+            print(f'{v.name} [{c}]: {len(r["segments"])} 本に切った  {r["segments"]}  {words}')
 
 
 if __name__ == '__main__':

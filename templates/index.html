@@ -49,6 +49,17 @@
   .judge button.sel.shift { background: #8e24aa; border-color: #8e24aa; }
   .judge input { flex: 1; min-width: 160px; font-size: 12px; }
   .msg { font-size: 12px; color: #888; }
+  .wordrow { display: flex; gap: 6px; align-items: center; font-size: 13px; margin-bottom: 6px; }
+  .wordrow input { width: 180px; font-size: 14px; }
+  .wordrow input.unsaved { background: #fff8e1; border-color: #f9a825; }
+  .auto { margin-top: 8px; font-size: 12px; display: grid; gap: 3px; }
+  .auto .row { display: flex; gap: 8px; align-items: center; }
+  .auto .lb { width: 92px; color: #555; }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 9px; color: #fff; }
+  .badge.ok { background: #43a047; } .badge.ng { background: #e53935; } .badge.na { background: #9e9e9e; }
+  .letters span { display: inline-block; min-width: 1.2em; text-align: center; font-size: 15px; border-radius: 3px; margin-right: 1px; }
+  .letters .hit { background: #e8f5e9; } .letters .miss { background: #ffebee; color: #c62828; }
+  .clip .rl { font-size: 15px; color: #222; font-weight: bold; }
   .hint { font-size: 11px; color: #777; line-height: 1.7; margin-top: 10px; }
   .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 50; align-items: center; justify-content: center; }
   .modal-bg.show { display: flex; }
@@ -87,6 +98,7 @@
       1 正しく切れた　2 多く切れた<br>3 切れていない　4 ずれた<br>
       （選んでいる条件を判定して次の条件へ）<br>
       ↑ ↓ 条件を選ぶ　C 切った動画を順に再生<br>
+      W 正解の単語を入力（Enter で保存）<br>
       Space 元の動画の再生・停止<br>
       ] / N 次の動画　[ / P 前の動画
     </div>
@@ -95,6 +107,11 @@
   <div>
     <div class="panel">
       <div class="vtitle"><span id="vname">左の一覧から動画を選んでください</span><span class="msg" id="vmsg"></span></div>
+      <div class="wordrow" id="wordrow" style="display:none">
+        正解の単語 <input type="text" id="word" placeholder="例：あいう" onkeydown="if (event.key === 'Enter') saveWord()">
+        <button onclick="saveWord()">保存（Enter）</button>
+        <span class="msg" id="wordmsg"></span>
+      </div>
       <video class="main" id="player" controls preload="auto"></video>
       <div class="tracks" id="tracks"></div>
     </div>
@@ -105,7 +122,9 @@
 <div class="modal-bg" id="summaryModal" onclick="if (event.target === this) this.classList.remove('show')"><div class="modal">
   <h3>📊 条件ごとの判定（<span id="sumFolder"></span>）</h3>
   <table id="sumTable"></table>
-  <div class="hint">正しく切れた割合 = 正しく切れた ÷ 判定した動画。記録は results/eval/judgments.csv</div>
+  <div class="hint">正しく切れた割合 = 正しく切れた ÷ 判定した動画。記録は results/eval/judgments.csv<br>
+    自動：切り方 ○ = 切った本数が単語の文字数の整数倍、単語 ○ = 認識した文字の並びが単語（の繰り返し）と同じ、
+    文字 = 文字の正解率の平均（1 − 編集距離 ÷ 正解の並びの長さ）。正解の単語は results/eval/words.csv</div>
   <div style="text-align:right;margin-top:8px"><button onclick="document.getElementById('summaryModal').classList.remove('show')">閉じる</button></div>
 </div></div>
 
@@ -122,7 +141,8 @@
 
 <script>
 const JUDGMENTS = {{ judgments | tojson }};
-const JKEYS = {{ judgment_keys | tojson }};          // 1〜4 のキーの順（正しく切れた・多く切れた・切れていない・ずれた）
+const JKEYS = {{ judgment_keys | tojson }};
+const MODELS = {{ models | tojson }};          // 1〜4 のキーの順（正しく切れた・多く切れた・切れていない・ずれた）
 const COLORS = ['#3d7be0', '#43a047', '#fb8c00', '#8e24aa', '#00897b', '#e53935', '#6d4c41', '#546e7a', '#c0ca33'];
 let videos = [], folders = [], conds = [], current = null, results = {}, order = [], active = 0, loading = false;
 const player = document.getElementById('player');
@@ -169,6 +189,7 @@ async function openVideo(id) {
   loading = true; current = id; results = {}; active = 0;
   renderList(); window.scrollTo({top: 0});
   document.getElementById('vname').textContent = id;
+  showWord();
   player.src = '/video/' + id.split('/').map(encodeURIComponent).join('/');
   // 条件名を隠すときの並び順（動画ごとに決まった順で入れ替える）
   order = conds.map(c => c.key);
@@ -202,9 +223,10 @@ function renderCards() {
     if (r && r.error) body = `<div class="msg" style="color:#e53935">${esc(r.error)}</div>`;
     else if (r) {
       const j = r.judgment ? r.judgment.judgment : '';
+      const uni = r.recognized && r.recognized.unified;
       body = `<div class="clips">${r.clips.map((u, k) => `<div class="clip" data-k="${k}"><video src="${u}" muted playsinline preload="metadata"
-                 onclick="this.paused ? this.play() : this.pause()"></video>${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
-                 || '<div class="msg">文字区間が見つかりませんでした</div>'}</div>
+                 onclick="this.paused ? this.play() : this.pause()"></video>${uni ? `<span class="rl" title="${esc(topText(r, k))}">${esc(uni[k][0])}</span> ` : ''}${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
+                 || '<div class="msg">文字区間が見つかりませんでした</div>'}</div>${autoHtml(r)}
         <div class="judge">${JKEYS.map((k, n) => `<button class="${k} ${j === k ? 'sel' : ''}" onclick="judge('${c}', '${k}')">${n + 1} ${JUDGMENTS[k]}</button>`).join('')}
           <input type="text" id="note_${c}" placeholder="メモ（どの文字が・どうずれたか など）" value="${esc(r.judgment ? r.judgment.note : '')}"
                  onchange="if (results['${c}'].judgment) judge('${c}', results['${c}'].judgment.judgment, true)"></div>`;
@@ -213,6 +235,60 @@ function renderCards() {
     return `<div class="card ${i === active ? 'active' : ''}" data-i="${i}" onclick="setActive(${i})">
       <div class="ch"><b><span style="color:${COLORS[i % COLORS.length]}">■</span> ${esc(condTitle(c, i))}</b><span class="msg">${n}</span></div>${body}</div>`;
   }).join('');
+}
+// ---------------- 正解の単語と自動の判定
+function curVideo() { return videos.find(v => v.id === current); }
+function showWord() {
+  const v = curVideo(), el = document.getElementById('word');
+  document.getElementById('wordrow').style.display = v ? 'flex' : 'none';
+  if (!v) return;
+  el.value = v.word || v.candidate || '';
+  const unsaved = !v.word;
+  el.classList.toggle('unsaved', unsaved && !!el.value);
+  document.getElementById('wordmsg').textContent = v.word ? '保存済み'
+    : (v.candidate ? '動画名からの候補です。合っていれば Enter で保存（保存すると自動の判定が出ます）' : '単語を入れて Enter で保存');
+}
+async function saveWord() {
+  const v = curVideo(); if (!v) return;
+  const word = document.getElementById('word').value.trim();
+  const r = await (await fetch('/api/word', {method: 'PUT', headers: {'Content-Type': 'application/json'},
+                                            body: JSON.stringify({video: v.id, word})})).json();
+  if (!r.ok) { flash('保存できませんでした'); return; }
+  v.word = r.word; showWord(); document.getElementById('word').blur();
+  // 自動の判定を出し直す（切った結果は保存してあるのですぐ）
+  for (const c of order) {
+    if (!results[c] || results[c].error) continue;
+    const x = await (await fetch('/api/segment', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                 body: JSON.stringify({video: v.id, condition: c})})).json();
+    if (current === v.id) results[c] = x;
+  }
+  renderCards(); flash(word ? `正解「${word}」を保存しました` : '正解を消しました');
+}
+function topText(r, k) {
+  if (!r.top3) return '';
+  return Object.entries(MODELS).map(([m, name]) => r.top3[m] && r.top3[m][k] ?
+    `${name}: ` + r.top3[m][k].map(([c, p]) => `${c} ${Math.round(p * 100)}%`).join(' / ') : '').filter(Boolean).join('\n');
+}
+function lettersHtml(s, target) {
+  // 認識した文字を、正解の並び（単語の繰り返し）と同じ位置どうしで色分けする
+  return [...s].map((ch, i) => `<span class="${target && target[i] === ch ? 'hit' : 'miss'}">${esc(ch)}</span>`).join('') || '－';
+}
+function autoHtml(r) {
+  const rec = r.recognized;
+  if (!rec) return '<div class="auto"><div class="msg">単体指文字の3モデルが見つからないので認識していません（config.json の char_*）</div></div>';
+  const a = r.auto;
+  const badge = ok => ok === null || ok === undefined ? '<span class="badge na">－</span>' : `<span class="badge ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</span>`;
+  let h = '<div class="auto">';
+  h += `<div class="row"><span class="lb">切り方（自動）</span>${a ? badge(a.cut_ok) : badge(null)}
+        <span class="msg">${a ? `${a.clips} 本 ／ 正解「${esc(a.word)}」${[...a.word].length} 文字` + (a.cut_ok ? (a.repeats > 1 ? `（${a.repeats} 回の繰り返し）` : '') : '') : '正解の単語を入れると判定します'}</span></div>`;
+  for (const [m, name] of Object.entries(MODELS)) {
+    if (!rec[m]) continue;
+    const s = rec[m].map(x => x[0]).join(''), j = a && a.models[m];
+    h += `<div class="row"><span class="lb">${esc(name)}</span>${j ? badge(j.ok) : badge(null)}
+          <span class="letters">${lettersHtml(s, j ? j.target : '')}</span>
+          ${j ? `<span class="msg">文字の正解率 ${Math.round(j.char_acc * 100)}%${j.target !== a.word ? `（正解の並び「${esc(j.target)}」）` : ''}</span>` : ''}</div>`;
+  }
+  return h + '</div>';
 }
 function setActive(i) {
   active = (i + order.length) % order.length;
@@ -299,6 +375,7 @@ document.addEventListener('keydown', e => {
   else if (k === 'ArrowDown') { e.preventDefault(); setActive(active + 1); }
   else if (k === 'ArrowUp') { e.preventDefault(); setActive(active - 1); }
   else if (k === 'c' || k === 'C') { e.preventDefault(); playClips(); }
+  else if (k === 'w' || k === 'W') { e.preventDefault(); const el = document.getElementById('word'); el.focus(); el.select(); }
   else if (k === ' ') { e.preventDefault(); player.paused ? player.play() : player.pause(); }
   else if (k === ']' || k === 'n' || k === 'N') { e.preventDefault(); go(1); }
   else if (k === '[' || k === 'p' || k === 'P') { e.preventDefault(); go(-1); }
@@ -317,9 +394,15 @@ async function openSummary() {
   const rows = await (await fetch('/api/summary?folder=' + encodeURIComponent(f))).json();
   document.getElementById('sumFolder').textContent = f || 'すべてのフォルダ';
   const pct = (a, n) => n ? `${a}（${Math.round(100 * a / n)}%）` : '－';
-  document.getElementById('sumTable').innerHTML = '<tr><th>条件</th><th>判定</th>' + JKEYS.map(k => `<th>${JUDGMENTS[k]}</th>`).join('') + '</tr>' +
+  const rate = x => x === null || x === undefined ? '－' : `${Math.round(x * 100)}%`;
+  document.getElementById('sumTable').innerHTML = '<tr><th rowspan="2">条件</th><th colspan="' + (JKEYS.length + 1) + '">目で見た判定</th>' +
+      '<th colspan="' + (2 + 2 * Object.keys(MODELS).length) + '">自動（正解の単語がある動画）</th></tr><tr><th>判定</th>' +
+      JKEYS.map(k => `<th>${JUDGMENTS[k]}</th>`).join('') + '<th>動画</th><th>切り方 ○</th>' +
+      Object.values(MODELS).map(n => `<th>${esc(n)} 単語 ○</th><th>文字</th>`).join('') + '</tr>' +
     rows.map(r => `<tr><td>${esc(r.title)}</td><td>${r.judged} / ${r.videos}</td>` +
-      JKEYS.map(k => `<td>${k === 'ok' ? '<b>' : ''}${pct(r[k], r.judged)}${k === 'ok' ? '</b>' : ''}</td>`).join('') + '</tr>').join('');
+      JKEYS.map(k => `<td>${k === 'ok' ? '<b>' : ''}${pct(r[k], r.judged)}${k === 'ok' ? '</b>' : ''}</td>`).join('') +
+      `<td>${r.auto_videos}</td><td><b>${rate(r.cut_ok_rate)}</b></td>` +
+      Object.keys(MODELS).map(m => `<td>${rate(r[m + '_word_rate'])}</td><td>${rate(r[m + '_char_acc'])}</td>`).join('') + '</tr>').join('');
   document.getElementById('summaryModal').classList.add('show');
 }
 
