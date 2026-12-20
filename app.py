@@ -91,12 +91,49 @@ def write_judgment(row):
         rows = read_judgments()
         rows[(row['video'], row['condition'])] = row
         EVAL_DIR.mkdir(parents=True, exist_ok=True)
-        cols = ['video', 'condition', 'judgment', 'judgment_name', 'clips', 'note', 'judged_at']
+        cols = ['video', 'condition', 'judgment', 'judgment_name', 'clips', 'note', 'judged_at', 'auto']
         with open(JUDGE_CSV, 'w', newline='', encoding='utf-8-sig') as f:
             w = csv.DictWriter(f, fieldnames=cols)
             w.writeheader()
             for r in sorted(rows.values(), key=lambda r: (r['video'], r['condition'])):
                 w.writerow({k: r.get(k, '') for k in cols})
+
+
+def delete_judgment(video, cond):
+    with csv_lock:
+        rows = read_judgments()
+    if rows.pop((video, cond), None) is not None:
+        with csv_lock:
+            cols = ['video', 'condition', 'judgment', 'judgment_name', 'clips', 'note', 'judged_at', 'auto']
+            with open(JUDGE_CSV, 'w', newline='', encoding='utf-8-sig') as f:
+                w = csv.DictWriter(f, fieldnames=cols)
+                w.writeheader()
+                for r in sorted(rows.values(), key=lambda r: (r['video'], r['condition'])):
+                    w.writerow({k: r.get(k, '') for k in cols})
+
+
+def word_read(auto):
+    """正解の単語と同じ単語が読み取れているか（統一モデルか既存のどちらかで、検出した文字が全て正しい＝全文字 ○）"""
+    return bool(auto) and any(m and m.get('all_ok') for m in auto['models'].values())
+
+
+def auto_cut_judgment(vid, cond, auto, n_clips, current=None):
+    """
+    正解の単語と同じ単語が読み取れていれば、切り方を自動で「正しく切れた」にする（自分で判定したものは変えない）。
+    自動で付けた判定は、正解の単語を直して読み取れなくなったら消す。→ その動画・条件の判定
+    """
+    if current is not None and current.get('auto') != '1':
+        return current                                   # 自分で付けた判定はそのまま
+    if word_read(auto):
+        if current is None:
+            current = {'video': vid, 'condition': cond, 'judgment': 'ok', 'judgment_name': JUDGMENTS['ok'],
+                       'clips': n_clips, 'note': '自動：正解の単語と同じ単語が読み取れた',
+                       'judged_at': datetime.now().isoformat(timespec='seconds'), 'auto': '1'}
+            write_judgment(current)
+        return current
+    if current is not None:                              # 自動の判定だったが、読み取れなくなった
+        delete_judgment(vid, cond)
+    return None
 
 
 # ---------------------------------------------------------------- 正解の単語（動画ごとに1つ。繰り返す動画でも1つ）
@@ -201,14 +238,15 @@ def api_segment():
         traceback.print_exc()
         return jsonify({'error': f'{type(e).__name__}: {e}'}), 500
     stem = LM.file_key(path)                     # 切った動画のフォルダ名（フォルダが違う同じ名前の動画を分ける）
-    j = read_judgments().get((vid, cond))
+    auto = CR.auto_judge(r, read_words().get(vid, ''))
+    j = auto_cut_judgment(vid, cond, auto, len(r['clips']), read_judgments().get((vid, cond)))
     rec = r.get('recognized')
     return jsonify({'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
                     'scale': r['scale'], 'clips': [f'/clip/{cond}/{stem}/{c}' for c in r['clips']],
                     'p_gap': [p[0] for p in r['probs']], 'judgment': j,
                     'recognized': {m: rec[m] for m in CR.MODELS if m in rec} if rec else None,
                     'top3': rec.get('top3') if rec else None,
-                    'auto': CR.auto_judge(r, read_words().get(vid, ''))})
+                    'auto': auto})
 
 
 @app.route('/api/word', methods=['PUT'])
@@ -229,17 +267,25 @@ def api_judge():
         return jsonify({'error': '判定がありません'}), 400
     write_judgment({'video': d['video'], 'condition': d['condition'], 'judgment': d['judgment'],
                     'judgment_name': JUDGMENTS[d['judgment']], 'clips': d.get('clips', ''), 'note': d.get('note', ''),
-                    'judged_at': datetime.now().isoformat(timespec='seconds')})
+                    'judged_at': datetime.now().isoformat(timespec='seconds'), 'auto': ''})
     return jsonify({'ok': True})
 
 
 @app.route('/api/summary')
 def api_summary():
     """条件ごとの判定の数と割合（judgments.csv から）"""
-    j = read_judgments()
     words = read_words()
     folder = request.args.get('folder', '')
     vids = [(vid, p) for vid, p, f in list_videos() if not folder or f == folder]
+    # まだ開いていない動画も、切った結果と正解の単語があれば、読み取れているものを自動で「正しく切れた」にする
+    j0 = read_judgments()
+    for c in seg_model.all_conditions():
+        for vid, p in vids:
+            sp = SG.seg_path(c, p)
+            if words.get(vid) and sp.exists():
+                r = json.loads(sp.read_text(encoding='utf-8'))
+                auto_cut_judgment(vid, c, CR.auto_judge(r, words[vid]), len(r.get('clips', [])), j0.get((vid, c)))
+    j = read_judgments()
     ids = {vid for vid, _ in vids}
     out = []
     for c in seg_model.all_conditions():

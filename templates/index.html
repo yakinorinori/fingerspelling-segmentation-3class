@@ -233,6 +233,7 @@ function renderCards() {
                }</span><br>${k + 1}（${r.segments[k][1] - r.segments[k][0]}f）</div>`).join('')
                  || '<div class="msg">文字区間が見つかりませんでした</div>'}</div>${autoHtml(r)}
         <div class="judge">${JKEYS.map((k, n) => `<button class="${k} ${j === k ? 'sel' : ''}" onclick="judge('${c}', '${k}')">${n + 1} ${JUDGMENTS[k]}</button>`).join('')}
+          ${r.judgment && r.judgment.auto === '1' ? '<span class="msg" style="color:#2e7d32">自動（正解の単語と同じ単語が読み取れた）</span>' : ''}
           <input type="text" id="note_${c}" placeholder="メモ（どの文字が・どうずれたか など）" value="${esc(r.judgment ? r.judgment.note : '')}"
                  onchange="if (results['${c}'].judgment) judge('${c}', results['${c}'].judgment.judgment, true)"></div>`;
     }
@@ -267,6 +268,8 @@ async function saveWord() {
                                                  body: JSON.stringify({video: v.id, condition: c})})).json();
     if (current === v.id) results[c] = x;
   }
+  v.judged = order.filter(x => results[x] && results[x].judgment).length;
+  renderList();
   renderCards(); flash(word ? `正解「${word}」を保存しました` : '正解を消しました');
 }
 function topText(r, k) {
