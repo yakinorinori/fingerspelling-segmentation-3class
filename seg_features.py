@@ -14,6 +14,11 @@
   B6     手全体の動き：手首の速さ（肩幅単位、1・3フレーム）・動く向き（横・縦）・速さの変化と、
          速さを動画の中の中央値で割ったもの 8
   B7     右手の有無・その切り替わり 2
+  B8     移動の向きの変化：今の移動の向きと 1・3・5 フレーム前の移動の向きのなす角（cos・sin を動きの大きさで重み付け）6
+  B9     動きのまっすぐさ：始点〜終点の距離÷道のり・向きのそろい方（窓＝文字区間の長さの中央値とその半分）4
+  B10    手首の速さと指の形・手の向きの変化の比（手首は動くのに形・向きが変わらない → 1 に近い）4
+  B11    手の向きを基準にした移動の向き（手の縦の軸・横の軸に対する cos・sin）4
+  B12    腕の動き：前腕・上腕の向き・肘の位置と速さ・前腕の向きの変わる速さ・肘の速さ÷(肘＋手首) 13
   C1     手型7クラスSVM：7クラスの確率・最大値・2位との差・エントロピー・前後3フレームでの確率の変化 11
   C2t    動き5クラス（Transformer）：5クラスの確率・最大値・2位との差・エントロピー・確率の変化 9
   C2c    動き5クラス（1D-CNN）：同上 9
@@ -33,7 +38,7 @@ import numpy as np
 
 import body_location
 from config import CACHE_DIR, exists
-from landmarks import isolated_import
+from landmarks import VIS as LM_VIS, isolated_import
 
 TIPS = [4, 8, 12, 16, 20]
 ROOTS = [1, 5, 9, 13, 17]
@@ -291,6 +296,189 @@ def group_B7(raw, cfg, ctx):
     return np.stack([v, np.r_[0, np.abs(np.diff(v))]], 1).astype(np.float32), ['hand', 'hand_change']
 
 
+# ================================================================ B8〜B12 動きの形（濁点・半濁点・ー の動きと遷移を見分ける）
+def _wrist_xy(raw, cfg, ctx):
+    """体に対する手首の位置（B4 の横・縦。肩幅単位）"""
+    loc = ctx.get('B4')
+    if loc is None:
+        loc = group_B4(raw, cfg, ctx)[0]
+    return loc[:, :2].astype(np.float64)
+
+
+def _move_weight(xy):
+    """
+    動きの大きさの重み r/(1+r)。r = 手首の速さ（3フレーム）÷ 動画の中の中央値。
+    止まっているとき（向きが骨格の揺れで決まらないとき）は 0 に近づく。決め打ちの閾値は使わない
+    """
+    r = rel_to_median(shift_diff(xy, 3)[:, None])[:, 0].astype(np.float64)
+    return r / (1 + r)
+
+
+def _unit(v):
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-12)
+
+
+def _lag(x, k):
+    """k フレーム前の値（最初の k フレームは NaN）"""
+    out = np.full(x.shape, np.nan)
+    if len(x) > k:
+        out[k:] = x[:-k]
+    return out
+
+
+def group_B8(raw, cfg, ctx):
+    """
+    移動の向きの変化（前のフレームとの比較）
+      今の移動の向き（横 x・縦 y に対する角度。3フレームの差分の向き）と k フレーム前（k=1,3,5）の移動の向きのなす角 Δθ を
+        turn_k   = w × (1 − cos Δθ)   向きが変わった大きさ（まっすぐ＝0、逆向き＝2w）
+        turnsg_k = w × sin Δθ          曲がる向き（左回り＋・右回り−）
+      w = 動きの大きさの重み（止まっているときは 0 に近い）。角度は cos・sin で入れるので ±180° のつなぎ目が無い
+    """
+    xy = _wrist_xy(raw, cfg, ctx)
+    d = _unit(signed_diff(xy, 3).astype(np.float64))
+    w = _move_weight(xy)
+    cols, names = [], []
+    for k in (1, 3, 5):
+        p = _lag(d, k)
+        wk = np.sqrt(w * _lag(w[:, None], k)[:, 0])           # 今と k フレーム前の両方が動いているときだけ大きい
+        cos = (d * p).sum(1)
+        sin = p[:, 0] * d[:, 1] - p[:, 1] * d[:, 0]
+        cols += [wk * (1 - cos), wk * sin]
+        names += [f'turn_{k}', f'turnsg_{k}']
+    return np.stack(cols, 1).astype(np.float32), names
+
+
+def _window_sum(v, h):
+    """各フレームを中心とする ±h フレームの和（NaN を含む窓は NaN）"""
+    T = len(v)
+    bad = ~np.isfinite(v)
+    if v.ndim == 1:
+        v, bad = v[:, None], bad[:, None]
+    bad = bad.any(1)
+    c = np.vstack([np.zeros((1, v.shape[1])), np.cumsum(np.where(np.isfinite(v), v, 0), 0)])
+    cb = np.r_[0, np.cumsum(bad)]
+    out = np.full(v.shape, np.nan)
+    if T > 2 * h:
+        a, b = np.arange(0, T - 2 * h), np.arange(2 * h + 1, T + 1)
+        s = c[b] - c[a]
+        s[(cb[b] - cb[a]) > 0] = np.nan
+        out[h:T - h] = s
+    return out
+
+
+def group_B9(raw, cfg, ctx):
+    """
+    動きのまっすぐさ（窓＝文字区間の長さの中央値 char_window と、その半分。学習データから決まる）
+      straight_*  = 始点から終点までの距離 ÷ 実際に動いた道のり（直線＝1、曲がるほど・行って戻るほど小さい）
+      consist_*   = 窓の中の各ステップの向き（単位ベクトル）を、動きの大きさの重みで平均した長さ（同じ向きに動き続けると1。
+                    道のりではなく重みで平均するので、小さく行ったり来たりする揺れの影響が straight と違う）
+    """
+    xy = _wrist_xy(raw, cfg, ctx)
+    step = np.diff(xy, axis=0, prepend=np.full((1, 2), np.nan))
+    slen = np.linalg.norm(step, axis=1)
+    win = char_window(cfg)
+    # 各ステップの向き（単位ベクトル）と重み（動きの大きさ r/(1+r)。止まっているステップの揺れは効かない）
+    r = rel_to_median(slen[:, None].astype(np.float32))[:, 0].astype(np.float64)
+    ws = r / (1 + r)
+    wu = _unit(step) * ws[:, None]
+    cols, names = [], []
+    for tag, h in (('full', max(1, win // 2)), ('half', max(1, win // 4))):
+        path = _window_sum(slen, h)[:, 0]
+        T = len(xy)
+        chord = np.full(T, np.nan)
+        if T > 2 * h:
+            chord[h:T - h] = np.linalg.norm(xy[2 * h:] - xy[:T - 2 * h], axis=1)
+        straight = chord / (path + 1e-12)
+        num = np.linalg.norm(_window_sum(wu, h), axis=1)
+        consist = num / (_window_sum(ws, h)[:, 0] + 1e-12)
+        cols += [np.clip(straight, 0, 1), np.clip(consist, 0, 1)]
+        names += [f'straight_{tag}', f'consist_{tag}']
+    return np.stack(cols, 1).astype(np.float32), names
+
+
+def group_B10(raw, cfg, ctx):
+    """
+    手首の速さと、指の形・手の向きの変化の比（1・3フレーム）
+      wrist_vs_shape_k  = a / (a + b)   a = 手首の速さ ÷ 動画の中の中央値、b = 指の形（B1 の24列）の変化の速さ ÷ 動画の中の中央値
+      wrist_vs_orient_k = a / (a + o)   o = 手の向きの変わる速さ ÷ 動画の中の中央値
+      手首は動くのに指の形・向きが変わらない（濁点・半濁点・ー の移動）→ 1 に近い。形が変わる（遷移）→ 小さい。
+      どちらも中央値で割ってから比べるので、単位の違いと個人差をそろえる
+    """
+    xy = _wrist_xy(raw, cfg, ctx)
+    W = _world(raw)
+    shape = np.concatenate([_bends(W), _ext_spread(W)], 1)
+    shape = (shape - np.nanmean(shape, 0)) / (np.nanstd(shape, 0) + 1e-6)   # 列ごとの単位をそろえる（その動画の中で）
+    o, R, size = palm_frame(W)
+    cols, names = [], []
+    for d in (1, 3):
+        a = rel_to_median(shift_diff(xy, d)[:, None])[:, 0]
+        b = rel_to_median(shift_diff(shape.astype(np.float32), d)[:, None])[:, 0]
+        r = rel_to_median(_rot_angle(R, d)[:, None])[:, 0]
+        cols += [a / (a + b + 1e-6), a / (a + r + 1e-6)]
+        names += [f'wrist_vs_shape_{d}', f'wrist_vs_orient_{d}']
+    X = np.stack(cols, 1).astype(np.float32)
+    X[~valid_of(raw['lm'])] = np.nan
+    return X, names
+
+
+def group_B11(raw, cfg, ctx):
+    """
+    手の向きを基準にした移動の向き（画像の上で）
+      手の縦の軸 = 手首→中指の付け根、手の横の軸 = 小指の付け根→人差し指の付け根（どちらも画像の座標）
+      移動の向き（手首の3フレームの差分）と、それぞれの軸のなす角を cos・sin で、動きの大きさの重み w を掛けて入れる。
+      体やカメラの向きが変わっても、手から見た表現の向き（指の方へ・横へ など）としてそろう
+    """
+    w_, h_ = raw['width'], raw['height']
+    P = raw['lm'][:, :, :2].astype(np.float64) * [w_, h_]
+    along = _unit(P[:, 9] - P[:, 0])
+    across = _unit(P[:, 5] - P[:, 17])
+    d = _unit(signed_diff(P[:, 0], 3).astype(np.float64))
+    w = _move_weight(_wrist_xy(raw, cfg, ctx))
+    cols = []
+    for ax in (along, across):
+        cols += [w * (d * ax).sum(1), w * (ax[:, 0] * d[:, 1] - ax[:, 1] * d[:, 0])]
+    return np.stack(cols, 1).astype(np.float32), ['mv_along_cos', 'mv_along_sin', 'mv_across_cos', 'mv_across_sin']
+
+
+def group_B12(raw, cfg, ctx):
+    """
+    腕の動き（Pose の右の肩・肘・手首。肩幅単位）
+      前腕（肘→手首）と上腕（肩→肘）の向き（cos・sin）4
+      肘の位置（両肩の中点から。横・縦）2
+      肘の速さ（1・3フレーム）と ÷ 動画の中の中央値 4
+      前腕の向きの変わる速さ（度/フレーム、1・3フレーム）2
+      肘の速さ ÷ (肘の速さ ＋ 手首の速さ)：腕全体で動かす（濁点・半濁点・ー）と大きく、手首から先だけ動く（遷移）と小さい 1
+    """
+    flip = bool(cfg.get('flip'))
+    sh, el, wr = ((11, 13, 15) if flip else (12, 14, 16))            # 反転した画像では Pose の「右」は実際の左
+    w_, h_ = raw['width'], raw['height']
+    pose = raw['pose'].astype(np.float64)
+    P = pose[:, :, :2] * [w_, h_]
+    vis = pose[:, :, 2]
+    ok = (vis[:, [11, 12, sh, el, wr]] >= LM_VIS).all(1)
+    sw = np.linalg.norm(P[:, 11] - P[:, 12], axis=1)
+    sw = np.where(sw > 0, sw, np.nan)
+    P = P / sw[:, None, None]
+    P[~ok] = np.nan
+    mid = (P[:, 11] + P[:, 12]) / 2
+    fore = _unit(P[:, wr] - P[:, el])
+    upper = _unit(P[:, el] - P[:, sh])
+    elbow = P[:, el] - mid
+    ev = np.stack([shift_diff(elbow, 1), shift_diff(elbow, 3)], 1)
+    wv = shift_diff(P[:, wr] - mid, 3)
+    ang = np.degrees(np.arctan2(fore[:, 1], fore[:, 0]))
+    turn = []
+    for d in (1, 3):
+        t = np.full(len(ang), np.nan)
+        if len(ang) > 2 * d:
+            t[d:len(ang) - d] = np.abs((ang[2 * d:] - ang[:len(ang) - 2 * d] + 180) % 360 - 180) / (2 * d)
+        turn.append(t)
+    X = np.concatenate([fore, upper, elbow, ev, rel_to_median(ev.astype(np.float32)), np.stack(turn, 1),
+                        (ev[:, 1] / (ev[:, 1] + wv + 1e-12))[:, None]], 1).astype(np.float32)
+    return X, ['fore_cos', 'fore_sin', 'upper_cos', 'upper_sin', 'elbow_x', 'elbow_y', 'elbow_speed_v1', 'elbow_speed_v3',
+               'elbow_speed_v1_rel', 'elbow_speed_v3_rel', 'fore_turn_v1', 'fore_turn_v3', 'elbow_vs_wrist']
+
+
 # ================================================================ C 確信度
 _models = {}
 HANDSHAPE_SEQ = 10          # 手型7クラスSVM が学習したときの窓（10フレーム）
@@ -520,9 +708,10 @@ def group_C3top(raw, cfg, ctx):
 
 # ================================================================ 一覧
 GROUPS = {'A': group_A, 'B1': group_B1, 'B2': group_B2, 'B3': group_B3, 'B4': group_B4, 'B6': group_B6, 'B7': group_B7,
+          'B8': group_B8, 'B9': group_B9, 'B10': group_B10, 'B11': group_B11, 'B12': group_B12,
           'C1': group_C1, 'C2t': group_C2t, 'C2c': group_C2c, 'C3': group_C3, 'C3top': group_C3top}
 # B5（位置のガウス分布）は学習データで作るので seg_data.Featurizer が足す（B4 が必要）
-MODEL_FILES = {'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
+MODEL_FILES = {'B9': ['char_window'], 'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
                'C3': ['char_static', 'char_dynamic', 'char_unified', 'char_window'],
                'C3top': ['char_static', 'char_dynamic', 'char_unified', 'char_window']}
 
