@@ -12,6 +12,7 @@
 記録: results/eval/judgments.csv（動画・条件ごとに1行。判定し直すと上書き）
 """
 import csv
+import unicodedata
 import hashlib
 import json
 import subprocess
@@ -216,7 +217,7 @@ def api_word():
     d = request.json or {}
     if resolve(d.get('video')) is None:
         return jsonify({'error': '動画が見つかりません'}), 404
-    word = CR.norm_word(d.get('word', ''))
+    word = unicodedata.normalize('NFC', str(d.get('word', ''))).replace(' ', '').replace('　', '')  # 小さい文字は判定のときに普通の文字にする
     write_word(d['video'], word)
     return jsonify({'ok': True, 'word': word})
 
@@ -256,6 +257,7 @@ def api_summary():
         for m in CR.COMPARE:
             xs = [x['models'][m] for x in autos if x['models'].get(m)]
             a[f'{m}_word_rate'] = sum(x['ok'] for x in xs) / len(xs) if xs else None
+            a[f'{m}_all_rate'] = sum(x.get('all_ok', x['ok']) for x in xs) / len(xs) if xs else None
             a[f'{m}_char_acc'] = float(sum(x['char_acc'] for x in xs) / len(xs)) if xs else None
         out.append({'condition': c, 'title': seg_model.title_of(c), 'judged': n, 'videos': len(ids),
                     **{k: cnt[k] for k in JUDGMENTS}, 'ok_rate': cnt['ok'] / n if n else None, **a})

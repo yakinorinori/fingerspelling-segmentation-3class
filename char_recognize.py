@@ -98,8 +98,12 @@ def recognize_segments(raw, cfg, segs):
 KANA = re.compile(r'[ぁ-ゖァ-ヺー]+')
 
 
+# 小さい文字は普通の文字として扱う（指文字では同じ形のため）。例：りょこう → りよこう
+SMALL = str.maketrans('ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ', 'あいうえおつやゆよわかけアイウエオツヤユヨワカケ')
+
+
 def norm_word(w):
-    return unicodedata.normalize('NFC', str(w or '')).replace(' ', '').replace('　', '')
+    return unicodedata.normalize('NFC', str(w or '')).replace(' ', '').replace('　', '').translate(SMALL)
 
 
 def candidate_word(video_id):
@@ -133,47 +137,76 @@ def judge_cut(n_clips, word):
     return bool(n_clips > 0 and n_clips % L == 0), (n_clips // L if n_clips % L == 0 else round(n_clips / L, 1))
 
 
+def _find_word(cands, word):
+    """
+    区間ごとの候補の文字（cands[i] = その区間で選べる文字の集まり）の中で、正解の単語が続けて並ぶ場所を探す。
+    見つかれば最初の位置、無ければ None
+    """
+    L = len(word)
+    for i in range(len(cands) - L + 1):
+        if all(word[j] in cands[i + j] for j in range(L)):
+            return i
+    return None
+
+
 def judge_recognition(letters, word):
-    """認識の自動判定 → {'ok', 'char_acc', 'target'}（正解の並び＝単語を k 回繰り返したもの）"""
+    """
+    認識の自動判定
+      ok       単語 ○ ：認識した並びの中に正解の単語が1つでもあれば正解
+      all_ok   全文字 ○：検出した文字が全て正しい（並び＝単語を k 回繰り返したもの）
+      char_acc 文字の正解率：1 − 編集距離 ÷ 正解の並びの長さ
+      found    単語があった位置（何本目から）
+    """
     word = norm_word(word)
-    s = ''.join(letters)
+    s = norm_word(''.join(letters))
     if not word:
         return None
     k = max(1, int(round(len(s) / len(word)))) if s else 1
     target = word * k
     acc = max(0.0, 1 - edit_distance(s, target) / len(target))
-    return {'ok': s == target, 'char_acc': round(acc, 3), 'target': target, 'recognized': s}
+    found = _find_word([{c} for c in s], word)
+    return {'ok': found is not None, 'all_ok': s == target, 'found': found,
+            'char_acc': round(acc, 3), 'target': target, 'recognized': s}
 
 
 def judge_existing(static_letters, dynamic_letters, word):
     """
-    既存（静止状態SVM＋動作指文字）の判定：区間ごとに2つのモデルのどちらかの文字を選んで、
-    正解の並び（単語 × k）を作れれば ○。文字の正解率は、区間ごとにどちらかが正解の文字なら当たりとして数える
+    既存（静止状態SVM＋動作指文字）の判定。区間ごとに2つのモデルのどちらかの文字を選べるとして
+      ok       単語 ○ ：正解の単語を作れる場所が1つでもあれば正解（その単語を採用）
+      all_ok   全文字 ○：検出した全ての区間で、どちらかが正解の並び（単語 × k）の文字
+      char_acc 文字の正解率：区間ごとにどちらかが正解の文字なら当たりとして数える
     """
     word = norm_word(word)
     if not word:
         return None
+    static_letters = [norm_word(c) for c in static_letters]
+    dynamic_letters = [norm_word(c) for c in dynamic_letters]
     n = len(static_letters)
     k = max(1, int(round(n / len(word)))) if n else 1
     target = word * k
-    # 正解の文字に合う方を選んだ並び（どちらも合わなければ静止状態SVMの文字）
+    # 正解の並びに合う方を選んだ並び（どちらも合わなければ静止状態SVMの文字）
     chosen = ''.join(d if (s != t and d == t) else s for s, d, t in zip(static_letters, dynamic_letters, target))
     chosen += ''.join(static_letters[len(target):])
-    ok = n == len(target) and all(s == t or d == t for s, d, t in zip(static_letters, dynamic_letters, target))
+    all_ok = n == len(target) and all(s == t or d == t for s, d, t in zip(static_letters, dynamic_letters, target))
     acc = max(0.0, 1 - edit_distance(chosen, target) / len(target))
-    return {'ok': ok, 'char_acc': round(acc, 3), 'target': target, 'recognized': target if ok else chosen,
-            'static': ''.join(static_letters), 'dynamic': ''.join(dynamic_letters),
-            'pick': ['dynamic' if (s != t and d == t) else 'static' for s, d, t in zip(static_letters, dynamic_letters, target)]}
+    found = _find_word([{s, d} for s, d in zip(static_letters, dynamic_letters)], word)
+    pick = None
+    if found is not None:
+        pick = ['static' if static_letters[found + j] == word[j] else 'dynamic' for j in range(len(word))]
+    return {'ok': found is not None, 'all_ok': all_ok, 'found': found, 'pick': pick,
+            'char_acc': round(acc, 3), 'target': target, 'recognized': chosen,
+            'static': ''.join(static_letters), 'dynamic': ''.join(dynamic_letters)}
 
 
 def auto_judge(seg_result, word):
     """1本 × 1条件の自動判定（正解の単語が無ければ None）"""
+    raw_word = unicodedata.normalize('NFC', str(word or '')).strip()
     word = norm_word(word)
     if not word:
         return None
     n = len(seg_result.get('segments', []))
     ok, reps = judge_cut(n, word)
-    out = {'word': word, 'clips': n, 'cut_ok': ok, 'repeats': reps, 'models': {}}
+    out = {'word': word, 'word_raw': raw_word, 'clips': n, 'cut_ok': ok, 'repeats': reps, 'models': {}}
     rec = seg_result.get('recognized') or {}
     if 'unified' in rec:
         out['models']['unified'] = judge_recognition([x[0] for x in rec['unified']], word)

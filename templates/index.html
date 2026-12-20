@@ -125,7 +125,7 @@
   <h3>📊 条件ごとの判定（<span id="sumFolder"></span>）</h3>
   <table id="sumTable"></table>
   <div class="hint">正しく切れた割合 = 正しく切れた ÷ 判定した動画。記録は results/eval/judgments.csv<br>
-    自動：切り方 ○ = 切った本数が単語の文字数の整数倍、単語 ○ = 認識した文字の並びが単語（の繰り返し）と同じ、
+    自動：切り方 ○ = 切った本数が単語の文字数の整数倍、単語 ○ = 認識した並びの中に正解の単語が1つでもある、全文字 ○ = 検出した文字が全て正しい（単語の繰り返し）、
     文字 = 文字の正解率の平均（1 − 編集距離 ÷ 正解の並びの長さ）。正解の単語は results/eval/words.csv</div>
   <div style="text-align:right;margin-top:8px"><button onclick="document.getElementById('summaryModal').classList.remove('show')">閉じる</button></div>
 </div></div>
@@ -283,27 +283,31 @@ function autoHtml(r) {
   if (!rec) return '<div class="auto"><div class="msg">単体指文字の3モデルが見つからないので認識していません（config.json の char_*）</div></div>';
   const a = r.auto;
   const badge = ok => ok === null || ok === undefined ? '<span class="badge na">－</span>' : `<span class="badge ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</span>`;
-  const str = m => rec[m] ? rec[m].map(x => x[0]).join('') : '';
+  // 小さい文字は普通の文字として扱う（りょこう → りよこう）
+  const SM = {'ぁ':'あ','ぃ':'い','ぅ':'う','ぇ':'え','ぉ':'お','っ':'つ','ゃ':'や','ゅ':'ゆ','ょ':'よ','ゎ':'わ'};
+  const str = m => rec[m] ? rec[m].map(x => x[0]).join('').replace(/[ぁぃぅぇぉっゃゅょゎ]/g, c => SM[c]) : '';
   const accTxt = j => `<span class="msg">文字の正解率 ${Math.round(j.char_acc * 100)}%${j.target !== a.word ? `（正解の並び「${esc(j.target)}」）` : ''}</span>`;
+  const allTxt = j => `<span class="msg" style="margin-left:8px">全文字</span>${badge(j.all_ok)}`;
+  const posTxt = j => j.found !== null && j.found !== undefined ? `<span class="msg">（${j.found + 1}〜${j.found + [...a.word].length} 本目）</span>` : '';
   let h = '<div class="auto">';
   h += `<div class="row"><span class="lb">切り方（自動）</span>${a ? badge(a.cut_ok) : badge(null)}
-        <span class="msg">${a ? `${a.clips} 本 ／ 正解「${esc(a.word)}」${[...a.word].length} 文字` + (a.cut_ok ? (a.repeats > 1 ? `（${a.repeats} 回の繰り返し）` : '') : '') : '正解の単語を入れると判定します'}</span></div>`;
+        <span class="msg">${a ? `${a.clips} 本 ／ 正解「${esc(a.word_raw || a.word)}」${a.word_raw && a.word_raw !== a.word ? `（「${esc(a.word)}」として判定）` : ''}${[...a.word].length} 文字` + (a.cut_ok ? (a.repeats > 1 ? `（${a.repeats} 回の繰り返し）` : '') : '') : '正解の単語を入れると判定します'}</span></div>`;
   // 統一モデル
   if (rec.unified) {
     const j = a && a.models.unified;
     h += `<div class="row"><span class="lb">統一モデル</span>${j ? badge(j.ok) : badge(null)}
-          <span class="letters">${lettersHtml(str('unified'), j ? j.target : '')}</span>${j ? accTxt(j) : ''}</div>`;
+          <span class="letters">${lettersHtml(str('unified'), j ? j.target : '')}</span>${j ? posTxt(j) + allTxt(j) + accTxt(j) : ''}</div>`;
   }
-  // 既存（静止状態SVM＋動作指文字）：正解の単語を区間ごとにどちらかの結果で作れれば ○（その単語を採用）、作れなければ両方を出す
+  // 既存（静止状態SVM＋動作指文字）：正解の単語を区間ごとにどちらかの結果で1つでも作れれば ○（その単語を採用）、作れなければ両方を出す
   if (rec.static && rec.dynamic) {
     const j = a && a.models.existing;
     if (j && j.ok) {
       h += `<div class="row"><span class="lb">既存（静止SVM＋動作指文字）</span>${badge(true)}
-            <span class="letters">${[...j.target].map((ch, i) => `<span class="hit" title="${j.pick[i] === 'static' ? '静止状態SVM' : '動作指文字'}">${esc(ch)}<sub style="font-size:9px;color:#666">${j.pick[i] === 'static' ? '静' : '動'}</sub></span>`).join('')}</span>
-            ${accTxt(j)}</div>`;
+            <span class="letters">${[...a.word].map((ch, i) => `<span class="hit" title="${j.pick[i] === 'static' ? '静止状態SVM' : '動作指文字'}">${esc(ch)}<sub style="font-size:9px;color:#666">${j.pick[i] === 'static' ? '静' : '動'}</sub></span>`).join('')}</span>
+            ${posTxt(j) + allTxt(j) + accTxt(j)}</div>`;
     } else {
       h += `<div class="row"><span class="lb">既存（静止SVM＋動作指文字）</span>${j ? badge(false) : badge(null)}
-            <span class="msg">${j ? 'どちらの結果を選んでも正解の単語を作れません' : '正解の単語を入れると判定します'}</span>${j ? accTxt(j) : ''}</div>`;
+            <span class="msg">${j ? 'どちらの結果を選んでも正解の単語を作れません' : '正解の単語を入れると判定します'}</span>${j ? allTxt(j) + accTxt(j) : ''}</div>`;
       h += `<div class="row"><span class="lb" style="padding-left:12px">　静止状態SVM</span><span class="letters">${lettersHtml(str('static'), j ? j.target : '')}</span></div>`;
       h += `<div class="row"><span class="lb" style="padding-left:12px">　動作指文字</span><span class="letters">${lettersHtml(str('dynamic'), j ? j.target : '')}</span></div>`;
     }
@@ -416,13 +420,13 @@ async function openSummary() {
   const pct = (a, n) => n ? `${a}（${Math.round(100 * a / n)}%）` : '－';
   const rate = x => x === null || x === undefined ? '－' : `${Math.round(x * 100)}%`;
   document.getElementById('sumTable').innerHTML = '<tr><th rowspan="2">条件</th><th colspan="' + (JKEYS.length + 1) + '">目で見た判定</th>' +
-      '<th colspan="' + (2 + 2 * Object.keys(MODELS).length) + '">自動（正解の単語がある動画）</th></tr><tr><th>判定</th>' +
+      '<th colspan="' + (2 + 3 * Object.keys(MODELS).length) + '">自動（正解の単語がある動画）</th></tr><tr><th>判定</th>' +
       JKEYS.map(k => `<th>${JUDGMENTS[k]}</th>`).join('') + '<th>動画</th><th>切り方 ○</th>' +
-      Object.values(MODELS).map(n => `<th>${esc(n)} 単語 ○</th><th>文字</th>`).join('') + '</tr>' +
+      Object.values(MODELS).map(n => `<th>${esc(n)} 単語 ○</th><th>全文字 ○</th><th>文字</th>`).join('') + '</tr>' +
     rows.map(r => `<tr><td>${esc(r.title)}</td><td>${r.judged} / ${r.videos}</td>` +
       JKEYS.map(k => `<td>${k === 'ok' ? '<b>' : ''}${pct(r[k], r.judged)}${k === 'ok' ? '</b>' : ''}</td>`).join('') +
       `<td>${r.auto_videos}</td><td><b>${rate(r.cut_ok_rate)}</b></td>` +
-      Object.keys(MODELS).map(m => `<td>${rate(r[m + '_word_rate'])}</td><td>${rate(r[m + '_char_acc'])}</td>`).join('') + '</tr>').join('');
+      Object.keys(MODELS).map(m => `<td><b>${rate(r[m + '_word_rate'])}</b></td><td>${rate(r[m + '_all_rate'])}</td><td>${rate(r[m + '_char_acc'])}</td>`).join('') + '</tr>').join('');
   document.getElementById('summaryModal').classList.add('show');
 }
 
