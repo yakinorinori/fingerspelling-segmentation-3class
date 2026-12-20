@@ -13,6 +13,12 @@
                  状態ごとの指文字らしさの平均・分散、右手が見えない割合、状態の移りやすさをその動画から求めるので、
                  閾値を決め打ちしない）。指文字らしさの平均が大きい方の状態を「指文字」とし、続くフレームを指文字の部分とする
               3. 指文字の部分ごとに、3クラス＋HSMM で1文字ずつに切る
+  s_lh_loc3class 左手＋指文字らしさ→3クラスで切る
+              両手を使う手話は左手が上がって動き、片手の手話は指文字の位置から外れることが多い。そこで
+              右手の指文字らしさ（上と同じ）と、Pose から取る左手の手がかり（左手首の高さ・速さ・両手の距離・両手の動きのそろい方）を並べ、
+              動画ごとに3状態（指文字／両手の手話／片手の手話・休み）の隠れマルコフモデルを EM で当てはめる
+              （状態ごとの平均・分散・移りやすさはその動画から求める）。指文字らしさが高く左手が下がって動かない状態を「指文字」とし、
+              その部分ごとに 3クラス＋HSMM で1文字ずつに切る
   （文章の指文字区間の正解ができたら、その正解で学習した「指文字／それ以外」のモデルで見つける条件を足す）
 
 使い方
@@ -37,6 +43,7 @@ import segment as SG
 CONDITIONS = {
     's_3class': '3クラスだけで切る',
     's_loc3class': '指文字らしさ（手の位置）→3クラスで切る',
+    's_lh_loc3class': '左手＋指文字らしさ→3クラスで切る',
 }
 OUT_DIR = config.RESULT_DIR / 'sentence'
 EPS = 1e-12
@@ -139,6 +146,148 @@ def fs_hmm(x, n_iter=50, tol=1e-4):
     return gamma[:, fs], st == fs, info
 
 
+# ---------------------------------------------------------------- 左手の手がかり＋指文字らしさ の3状態 HMM
+LEFT_NAMES = ['指文字らしさ', '左手首の高さ', '左手首の速さ', '両手の距離', '両手の動きのそろい方']
+
+
+def left_features(raw, cfg):
+    """
+    Pose から左手の手がかり (T,4)：左手首の高さ（両肩の中点から上が正、肩幅単位）・左手首の速さ（log(1+速さ÷動画の中の中央値)）・
+    両手首の距離（肩幅単位）・両手の動きのそろい方（同じ向き か 左右対称 の向きにどれだけ一緒に動くか。止まっていれば 0）。
+    体か手首が見えないフレームは NaN
+    """
+    flip = bool(cfg.get('flip'))
+    (lsh, lwr), (rsh, rwr) = ((12, 16), (11, 15)) if flip else ((11, 15), (12, 16))   # 反転した画像では Pose の左右が逆
+    w, h = raw['width'], raw['height']
+    pose = np.asarray(raw['pose'], np.float64)
+    T = len(pose)
+    if T == 0:
+        return np.zeros((0, 4))
+    P = pose[:, :, :2] * [w, h]
+    ok = (pose[:, [lsh, rsh, lwr, rwr], 2] >= LM.VIS).all(1)
+    sw = np.linalg.norm(P[:, lsh] - P[:, rsh], axis=1)
+    sw = np.where(ok & (sw > 0), sw, np.nan)
+    mid = (P[:, lsh] + P[:, rsh]) / 2
+    L = (P[:, lwr] - mid) / sw[:, None]
+    R = (P[:, rwr] - mid) / sw[:, None]
+    height = -L[:, 1]                                             # 画像の y は下向きなので符号を反転
+
+    def vel(X):
+        v = np.full(X.shape, np.nan)
+        if T > 2:
+            v[1:-1] = (X[2:] - X[:-2]) / 2
+        return v
+
+    vl, vr = vel(L), vel(R)
+    sl, sr = np.linalg.norm(vl, axis=1), np.linalg.norm(vr, axis=1)
+
+    def rel(x):
+        m = np.nanmedian(x) if np.isfinite(x).any() else np.nan
+        return x / m if m and np.isfinite(m) and m > 0 else np.zeros_like(x)
+
+    rl, rr = rel(sl), rel(sr)
+    wl, wr = rl / (1 + rl), rr / (1 + rr)
+    ul = vl / (sl[:, None] + 1e-12)
+    ur = vr / (sr[:, None] + 1e-12)
+    same = (ul * ur).sum(1)
+    mirror = (ul * (ur * [-1, 1])).sum(1)                         # 左右対称の動き（横だけ反対）
+    sync = np.sqrt(wl * wr) * np.maximum(same, mirror)
+    return np.stack([height, np.log1p(rl), np.linalg.norm(L - R, axis=1), sync], 1)
+
+
+def multi_hmm(X, miss, K=3, n_iter=60, tol=1e-4, seed=0):
+    """
+    X: (T,D) 観測（NaN の次元はそのフレームでは使わない）、miss: (T,) bool 右手が見えないフレーム（状態ごとの割合も学習）
+    → (状態ごとの確率 (T,K), ビタビの状態 (T,), 平均 (K,D), 分散 (K,D), 推移 (K,K), 右手が見えない割合 (K,))
+    対角の正規分布の HMM を EM で当てはめる（初めの値は k-means）
+    """
+    from sklearn.cluster import KMeans
+    T, D = X.shape
+    has = np.isfinite(X)
+    mu0 = np.array([np.nanmean(X[:, d]) if has[:, d].any() else 0.0 for d in range(D)])
+    sd0 = np.array([np.nanstd(X[:, d]) if has[:, d].sum() > 1 else 1.0 for d in range(D)])
+    sd0 = np.where(sd0 > 0, sd0, 1.0)
+    Z = np.where(has, (X - mu0) / sd0, 0.0)                       # 標準化して計算（最後に戻す）
+    lab = KMeans(K, n_init=10, random_state=seed).fit_predict(np.c_[Z, miss.astype(float)])
+    G = np.eye(K)[lab]
+    A = np.full((K, K), 0.05 / max(1, K - 1)) + np.eye(K) * (0.95 - 0.05 / max(1, K - 1))
+    pi = np.full(K, 1.0 / K)
+    prev = -np.inf
+    for it in range(n_iter + 1):
+        # M ステップ（1回目は k-means の割り当てから）
+        w = G[:, :, None] * has[:, None, :]                       # (T,K,D)
+        sw = w.sum(0) + 1e-9
+        mu = (w * Z[:, None, :]).sum(0) / sw
+        var = np.maximum((w * (Z[:, None, :] - mu[None]) ** 2).sum(0) / sw, 1e-2)
+        pm = np.clip((G * miss[:, None]).sum(0) / (G.sum(0) + 1e-9), 1e-3, 1 - 1e-3)
+        if it:
+            pi = np.clip(G[0], 1e-3, None)
+            pi /= pi.sum()
+            A = xi_sum + 1e-9
+            A /= A.sum(1, keepdims=True)
+        # 出力の対数確率
+        lp = -0.5 * (np.log(2 * np.pi * var)[None] + (Z[:, None, :] - mu[None]) ** 2 / var[None])
+        logB = (lp * has[:, None, :]).sum(2) + np.where(miss[:, None], np.log(pm)[None], np.log(1 - pm)[None])
+        mx = logB.max(1, keepdims=True)
+        Bm = np.exp(logB - mx)
+        alpha = np.zeros((T, K))
+        c = np.zeros(T)
+        alpha[0] = pi * Bm[0]
+        c[0] = alpha[0].sum() + EPS
+        alpha[0] /= c[0]
+        for t in range(1, T):
+            alpha[t] = (alpha[t - 1] @ A) * Bm[t]
+            c[t] = alpha[t].sum() + EPS
+            alpha[t] /= c[t]
+        beta = np.ones((T, K))
+        for t in range(T - 2, -1, -1):
+            beta[t] = (A @ (Bm[t + 1] * beta[t + 1])) / c[t + 1]
+        G = alpha * beta
+        G /= G.sum(1, keepdims=True) + EPS
+        xi_sum = ((alpha[:-1, :, None] * A[None] * (Bm[1:] * beta[1:])[:, None, :]) / c[1:, None, None]).sum(0)
+        ll = float(np.log(c).sum() + mx.sum())
+        if it and abs(ll - prev) < tol * max(1.0, abs(ll)):
+            break
+        prev = ll
+    logA = np.log(A + EPS)
+    d = np.log(pi + EPS) + logB[0]
+    back = np.zeros((T, K), int)
+    for t in range(1, T):
+        sc = d[:, None] + logA
+        back[t] = sc.argmax(0)
+        d = sc.max(0) + logB[t]
+    st = np.zeros(T, int)
+    st[-1] = int(d.argmax())
+    for t in range(T - 1, 0, -1):
+        st[t - 1] = back[t, st[t]]
+    return G, st, mu * sd0 + mu0, var * sd0 ** 2, A, pm, (mu, pm)
+
+
+def lh_regions(like, left):
+    """
+    指文字らしさ (T,) と左手の手がかり (T,4) → 3状態に分けて、指文字の状態の部分を返す。
+    状態の名前は学習した平均から決める（標準化した値で比べる。決め打ちの閾値は使わない）：
+      指文字       = 指文字らしさ − 左手首の高さ − 左手首の速さ が最も大きい状態
+      両手の手話   = 残りのうち 左手首の高さ＋左手首の速さ＋両手の動きのそろい方 が大きい状態
+      片手の手話・休み = 残り
+    """
+    X = np.c_[like, left]
+    T = len(X)
+    miss = ~np.isfinite(like)
+    if T < 3 or np.isfinite(like).sum() < 3:
+        return np.zeros(T), np.zeros(T, bool), {}, np.zeros((T, 3))
+    G, st, mu, var, A, pm, (mz, _) = multi_hmm(X, miss, 3)
+    fs = int(np.argmax(mz[:, 0] - mz[:, 1] - mz[:, 2] - 2 * pm))   # 右手が見えない状態は指文字ではない
+    rest = [k for k in range(3) if k != fs]
+    two = max(rest, key=lambda k: mz[k, 1] + mz[k, 2] + mz[k, 4])
+    other = [k for k in rest if k != two][0]
+    order = [fs, two, other]
+    info = {'states': ['指文字', '両手の手話', '片手の手話・休み'], 'features': LEFT_NAMES,
+            'mean': np.round(mu[order], 3).tolist(), 'var': np.round(var[order], 3).tolist(),
+            'miss': np.round(pm[order], 3).tolist(), 'stay': np.round(np.diag(A)[order], 4).tolist()}
+    return G[:, fs], st == fs, info, G[:, order]
+
+
 # ---------------------------------------------------------------- 1本
 def result_path(cond, model, video):
     return OUT_DIR / cond / model / f'{LM.norm(Path(video).stem)}.json'
@@ -170,7 +319,13 @@ def run(video, cond, model=None, cfg=None, force=False):
         like = np.full(len(Z), np.nan)
         if ok.any():
             like[ok] = gmm.score_samples(Z[ok])
-        post, is_fs, info = fs_hmm(like)
+        if cond == 's_lh_loc3class':
+            left = left_features(raw, cfg)
+            post, is_fs, info, G = lh_regions(like, left)
+            out['two_hand_prob'] = np.round(G[:, 1], 3).tolist()
+            out['left_height'] = [None if not np.isfinite(v) else round(float(v), 3) for v in left[:, 0]]
+        else:
+            post, is_fs, info = fs_hmm(like)
         regions = D.runs(is_fs) if len(is_fs) else []
         pack = seg_model.load(model)
         segs = []
