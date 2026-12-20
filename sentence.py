@@ -1,0 +1,273 @@
+# -*- coding: utf-8 -*-
+"""
+手話の文章動画の中の指文字を見つけて1文字ずつ切り、切った1本ずつを単体指文字の3モデルで認識する
+
+見つけ方（条件）
+  s_3class    3クラスだけで切る
+              文章全体を、単語動画で学習した3クラス（遷移/静止/動作）のモデル＋区間の長さの復号（HSMM）で切る。
+              単語動画と同じやり方なので、普通の手話の部分も文字として切られることがある（比べる基準）
+  s_loc3class 指文字らしさ（手の位置）→3クラスで切る
+              1. フレームごとの「指文字らしさ」＝ 単語動画の静止・動作フレームの手首の位置に当てはめた
+                 混合ガウス分布（3クラスのモデルの B5 と同じもの）の対数尤度
+              2. 動画ごとに「指文字／それ以外」の2状態の隠れマルコフモデルを当てはめる（EM で動画ごとに学習。
+                 状態ごとの指文字らしさの平均・分散、右手が見えない割合、状態の移りやすさをその動画から求めるので、
+                 閾値を決め打ちしない）。指文字らしさの平均が大きい方の状態を「指文字」とし、続くフレームを指文字の部分とする
+              3. 指文字の部分ごとに、3クラス＋HSMM で1文字ずつに切る
+  （文章の指文字区間の正解ができたら、その正解で学習した「指文字／それ以外」のモデルで見つける条件を足す）
+
+使い方
+  python sentence.py 動画.mp4 [...] --model c2_B --json      結果を JSON で出す（実験記録アプリから呼ぶ）
+  python sentence.py --dir 文章動画のフォルダ                  フォルダ内をすべて処理
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+import char_recognize as CR
+import config
+import landmarks as LM
+import seg_decode as D
+import seg_features as SF
+import seg_model
+import segment as SG
+
+CONDITIONS = {
+    's_3class': '3クラスだけで切る',
+    's_loc3class': '指文字らしさ（手の位置）→3クラスで切る',
+}
+OUT_DIR = config.RESULT_DIR / 'sentence'
+EPS = 1e-12
+
+
+def default_model():
+    av = seg_model.available()
+    for c in ('c2_B', 'c5_B_C1_C2t', 'c3_B_C1_C2t'):
+        if c in av:
+            return c
+    if not av:
+        raise RuntimeError('3クラスの学習済みモデルがありません（python train.py で学習してください）')
+    return av[0]
+
+
+def location_gmm(model):
+    """指文字らしさに使う混合ガウス分布（選んだモデルに無ければ、持っている学習済みモデルのもの）"""
+    for c in [model] + seg_model.available():
+        g = seg_model.load(c)['feat'].gmm
+        if g is not None:
+            return g, c
+    raise RuntimeError('手の位置のガウス分布を持つモデルがありません（B5 を使う条件を学習してください）')
+
+
+# ---------------------------------------------------------------- 指文字／それ以外 の2状態 HMM（動画ごとに EM）
+def _norm_logpdf(x, m, v):
+    return -0.5 * (np.log(2 * np.pi * v) + (x - m) ** 2 / v)
+
+
+def fs_hmm(x, n_iter=50, tol=1e-4):
+    """
+    x: フレームごとの指文字らしさ（右手が無いフレームは nan）
+    → (フレームごとの指文字の状態の確率 (T,), 指文字の状態か (T,) bool, 学習した値)
+    """
+    T = len(x)
+    has = np.isfinite(x)
+    if T == 0 or has.sum() < 2:
+        return np.zeros(T), np.zeros(T, bool), {}
+    xs = np.where(has, x, 0.0)
+    # 初めの値：右手が見えるフレームを指文字らしさの中央値で2つに分ける
+    med = np.median(x[has])
+    hi = has & (x >= med)
+    lo = ~hi
+    mu = np.array([x[has & lo].mean() if (has & lo).any() else med - 1, x[hi].mean()])
+    var = np.array([max(x[has & lo].var() if (has & lo).sum() > 1 else 1, 1e-3), max(x[hi].var() if hi.sum() > 1 else 1, 1e-3)])
+    miss = np.array([np.clip((~has[lo]).mean(), 1e-3, 1 - 1e-3), 1e-3 if hi.any() else 0.5])
+    A = np.array([[0.95, 0.05], [0.05, 0.95]])
+    pi = np.array([0.5, 0.5])
+    prev = -np.inf
+    for _ in range(n_iter):
+        # 出力の対数確率 (T,2)：右手が無い確率 × 位置の正規分布
+        logB = np.where(has[:, None], np.log(1 - miss)[None] + _norm_logpdf(xs[:, None], mu[None], var[None]),
+                        np.log(miss)[None])
+        # 前向き・後ろ向き（スケーリング）
+        Bm = np.exp(logB - logB.max(1, keepdims=True))
+        alpha = np.zeros((T, 2))
+        c = np.zeros(T)
+        alpha[0] = pi * Bm[0]
+        c[0] = alpha[0].sum() + EPS
+        alpha[0] /= c[0]
+        for t in range(1, T):
+            alpha[t] = (alpha[t - 1] @ A) * Bm[t]
+            c[t] = alpha[t].sum() + EPS
+            alpha[t] /= c[t]
+        beta = np.ones((T, 2))
+        for t in range(T - 2, -1, -1):
+            beta[t] = (A @ (Bm[t + 1] * beta[t + 1])) / c[t + 1]
+        gamma = alpha * beta
+        gamma /= gamma.sum(1, keepdims=True) + EPS
+        xi = (alpha[:-1, :, None] * A[None] * (Bm[1:] * beta[1:])[:, None, :]) / c[1:, None, None]
+        ll = float(np.log(c).sum() + logB.max(1).sum())
+        # 更新
+        pi = np.clip(gamma[0], 1e-3, None)
+        pi /= pi.sum()
+        A = xi.sum(0) + EPS
+        A /= A.sum(1, keepdims=True)
+        w = gamma * has[:, None]
+        sw = w.sum(0) + EPS
+        mu = (w * xs[:, None]).sum(0) / sw
+        var = np.maximum((w * (xs[:, None] - mu[None]) ** 2).sum(0) / sw, 1e-3)
+        miss = np.clip((gamma * (~has)[:, None]).sum(0) / (gamma.sum(0) + EPS), 1e-3, 1 - 1e-3)
+        if abs(ll - prev) < tol * max(1.0, abs(ll)):
+            break
+        prev = ll
+    fs = int(np.argmax(mu))                       # 指文字らしさの平均が大きい方が「指文字」
+    # 一番もっともらしい状態の並び（ビタビ）
+    logA = np.log(A + EPS)
+    d = np.log(pi + EPS) + logB[0]
+    back = np.zeros((T, 2), int)
+    for t in range(1, T):
+        s = d[:, None] + logA
+        back[t] = s.argmax(0)
+        d = s.max(0) + logB[t]
+    st = np.zeros(T, int)
+    st[-1] = int(d.argmax())
+    for t in range(T - 1, 0, -1):
+        st[t - 1] = back[t, st[t]]
+    info = {'mean': mu.round(3).tolist(), 'var': var.round(3).tolist(), 'miss': miss.round(3).tolist(),
+            'stay': np.diag(A).round(4).tolist(), 'fs_state': fs}
+    return gamma[:, fs], st == fs, info
+
+
+# ---------------------------------------------------------------- 1本
+def result_path(cond, model, video):
+    return OUT_DIR / cond / model / f'{LM.norm(Path(video).stem)}.json'
+
+
+def run(video, cond, model=None, cfg=None, force=False):
+    video = Path(video)
+    cfg = cfg or config.load()
+    model = model or default_model()
+    mp = seg_model.model_path(model)
+    rp = result_path(cond, model, video)
+    if rp.exists() and not force and rp.stat().st_mtime > max(mp.stat().st_mtime, video.stat().st_mtime):
+        out = json.loads(rp.read_text(encoding='utf-8'))
+        return SG.add_recognition(out, video, cfg, rp)
+    r = seg_model.segment_video(video, model, cfg)               # 文章全体の3クラスの確率と、全体を切った結果
+    probs = np.asarray(r['probs'])
+    out = {'video': str(video), 'condition': cond, 'title': CONDITIONS[cond], 'model': model,
+           'model_title': seg_model.title_of(model), 'frames': r['frames'], 'fps': r['fps'],
+           'letter_prob': np.round(probs[:, 1] + probs[:, 2], 3).tolist() if len(probs) else []}
+    if cond == 's_3class':
+        segs = r['segments']
+        regions = []
+    else:
+        gmm, gmm_from = location_gmm(model)
+        raw = LM.load(video, cfg)
+        X, n = SF.compute(raw, cfg, ['B4'], key=LM.video_key(video, cfg))['B4']
+        Z = X[:, [n.index('loc_x'), n.index('loc_y')]]
+        ok = np.isfinite(Z).all(1)
+        like = np.full(len(Z), np.nan)
+        if ok.any():
+            like[ok] = gmm.score_samples(Z[ok])
+        post, is_fs, info = fs_hmm(like)
+        regions = D.runs(is_fs) if len(is_fs) else []
+        pack = seg_model.load(model)
+        segs = []
+        for a, b in regions:                                       # 指文字の部分ごとに1文字ずつに切る
+            s, _ = D.decode(probs[a:b], pack['durations'])
+            segs += [[a + x, a + y] for x, y in s]
+        out.update({'likeness': [None if not np.isfinite(v) else round(float(v), 3) for v in like],
+                    'fs_prob': np.round(post, 3).tolist(), 'hmm': info, 'gmm_from': gmm_from})
+    out['regions'] = [[int(a), int(b)] for a, b in regions]
+    out['segments'] = [[int(a), int(b)] for a, b in segs]
+    clips = SG.cut_clips(video, out['segments'], r['fps'], SG.CLIP_DIR / 'sentence' / cond / model / LM.norm(video.stem))
+    out['clips'] = [str(p) for p in clips]
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
+    return SG.add_recognition(out, video, cfg, rp)
+
+
+# ---------------------------------------------------------------- 正解の単語（文章に複数）で自動判定
+def split_words(text):
+    import re
+    return [CR.norm_word(w) for w in re.split(r'[\s、，,・/／]+', str(text or '')) if CR.norm_word(w)]
+
+
+def auto_judge(res, words):
+    """
+    文章の正解の単語（複数）ごとに、認識した並びの中に続けて読めるか（小さい文字は普通の文字として扱う）
+      統一モデル : 区間ごとの文字
+      既存       : 区間ごとに 静止状態SVM か 動作指文字 のどちらかの文字を選べるとして
+    → {'words', 'letters'（正解の文字数の合計）, 'clips', models: {m: {'found': [位置 or None], 'n_found', 'extra'（単語に使われなかった区間の数）}}}
+    """
+    words = split_words(words) if isinstance(words, str) else words
+    if not words:
+        return None
+    rec = res.get('recognized') or {}
+    n = len(res.get('segments', []))
+    out = {'words': words, 'letters': sum(len(w) for w in words), 'clips': n, 'models': {}}
+    cands = {}
+    if 'unified' in rec:
+        cands['unified'] = [{CR.norm_word(x[0])} for x in rec['unified']]
+    if 'static' in rec and 'dynamic' in rec:
+        cands['existing'] = [{CR.norm_word(s[0]), CR.norm_word(d[0])} for s, d in zip(rec['static'], rec['dynamic'])]
+    for m, cs in cands.items():
+        used = [False] * len(cs)
+        found = []
+        for w in words:
+            pos = None
+            for i in range(len(cs) - len(w) + 1):       # まだ使っていない区間で探す（同じ単語が2回あるとき）
+                if not any(used[i:i + len(w)]) and all(w[j] in cs[i + j] for j in range(len(w))):
+                    pos = i
+                    break
+            if pos is not None:
+                for j in range(len(w)):
+                    used[pos + j] = True
+            found.append(pos)
+        out['models'][m] = {'found': found, 'n_found': sum(p is not None for p in found), 'extra': used.count(False)}
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('videos', nargs='*')
+    ap.add_argument('--dir', default='')
+    ap.add_argument('--conditions', default=','.join(CONDITIONS))
+    ap.add_argument('--model', default='', help='3クラスのモデル（既定は c2_B か、学習済みのもの）')
+    ap.add_argument('--config', default=None)
+    ap.add_argument('--force', action='store_true')
+    ap.add_argument('--json', action='store_true', help='結果を JSON で標準出力に出す（ログは標準エラー）')
+    ap.add_argument('--list-models', action='store_true')
+    args = ap.parse_args()
+    if args.list_models:
+        print(json.dumps({'models': [{'key': c, 'title': seg_model.title_of(c)} for c in seg_model.available()],
+                          'conditions': CONDITIONS}, ensure_ascii=False))
+        return
+    cfg = config.load(args.config)
+    videos = [Path(v) for v in args.videos]
+    if args.dir:
+        videos += sorted(p for p in Path(args.dir).expanduser().rglob('*') if p.suffix.lower() in config.VIDEO_EXTS
+                         and not p.name.startswith('.'))
+    conds = [c.strip() for c in args.conditions.split(',') if c.strip()]
+    log = sys.stderr if args.json else sys.stdout
+    results = []
+    for v in videos:
+        item = {'video': str(v), 'conditions': {}, 'errors': {}}
+        for c in conds:
+            try:
+                item['conditions'][c] = run(v, c, args.model or None, cfg, args.force)
+                r = item['conditions'][c]
+                rec = r.get('recognized') or {}
+                print(f'{v.name} [{CONDITIONS[c]}] 部分 {len(r["regions"])} / 文字 {len(r["segments"])} / 統一 '
+                      + ''.join(x[0] for x in rec.get('unified', [])), file=log)
+            except Exception as e:                                  # 1本の失敗で止めない
+                item['errors'][c] = f'{type(e).__name__}: {e}'
+                print(f'{v.name} [{c}] {item["errors"][c]}', file=log)
+        results.append(item)
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()
