@@ -290,7 +290,7 @@ def lh_regions(like, left):
 
 # ---------------------------------------------------------------- 1本
 def result_path(cond, model, video):
-    return OUT_DIR / cond / model / f'{LM.norm(Path(video).stem)}.json'
+    return OUT_DIR / cond / model / f'{LM.file_key(video)}.json'   # フォルダが違う同じ名前の動画を分ける
 
 
 def run(video, cond, model=None, cfg=None, force=False):
@@ -336,7 +336,7 @@ def run(video, cond, model=None, cfg=None, force=False):
                     'fs_prob': np.round(post, 3).tolist(), 'hmm': info, 'gmm_from': gmm_from})
     out['regions'] = [[int(a), int(b)] for a, b in regions]
     out['segments'] = [[int(a), int(b)] for a, b in segs]
-    clips = SG.cut_clips(video, out['segments'], r['fps'], SG.CLIP_DIR / 'sentence' / cond / model / LM.norm(video.stem))
+    clips = SG.cut_clips(video, out['segments'], r['fps'], SG.CLIP_DIR / 'sentence' / cond / model / LM.file_key(video))
     out['clips'] = [str(p) for p in clips]
     rp.parent.mkdir(parents=True, exist_ok=True)
     rp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')

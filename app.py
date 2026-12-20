@@ -200,7 +200,7 @@ def api_segment():
         import traceback
         traceback.print_exc()
         return jsonify({'error': f'{type(e).__name__}: {e}'}), 500
-    stem = LM.norm(path.stem)
+    stem = LM.file_key(path)                     # 切った動画のフォルダ名（フォルダが違う同じ名前の動画を分ける）
     j = read_judgments().get((vid, cond))
     rec = r.get('recognized')
     return jsonify({'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],

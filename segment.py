@@ -72,7 +72,7 @@ def cut_clips(video, segs, fps, out_dir):
 
 
 def seg_path(cond, video):
-    return SEG_DIR / cond / f'{LM.norm(Path(video).stem)}.json'
+    return SEG_DIR / cond / f'{LM.file_key(video)}.json'           # フォルダが違う同じ名前の動画を分ける
 
 
 def run(video, cond, cfg=None, force=False):
@@ -93,7 +93,7 @@ def run(video, cond, cfg=None, force=False):
         r['scale'] = None
     else:
         r = seg_model.segment_video(video, cond, cfg)
-    clips = cut_clips(video, r['segments'], r['fps'], CLIP_DIR / cond / LM.norm(video.stem))
+    clips = cut_clips(video, r['segments'], r['fps'], CLIP_DIR / cond / LM.file_key(video))
     out = {'video': str(video), 'condition': cond, 'frames': r['frames'], 'fps': r['fps'], 'segments': r['segments'],
            'scale': r['scale'], 'clips': [p.name for p in clips], 'probs': np.round(r['probs'], 3).tolist()}
     sp.parent.mkdir(parents=True, exist_ok=True)

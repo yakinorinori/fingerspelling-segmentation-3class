@@ -151,6 +151,15 @@ def extract(video, cfg):
             'pose': np.asarray(poses, np.float32).reshape(-1, 33, 3), 'width': w, 'height': h, 'fps': float(fps)}
 
 
+def file_key(video):
+    """
+    動画ごとの結果・切った動画の保存名：名前＋動画の場所（フルパス）のハッシュ。
+    違うフォルダに同じ名前の違う動画があっても混ざらない
+    """
+    p = Path(video)
+    return f'{norm(p.stem)}-{hashlib.md5(str(p.expanduser().resolve()).encode()).hexdigest()[:8]}'
+
+
 def video_key(video, cfg):
     p = Path(video)
     st = p.stat()
