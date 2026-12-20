@@ -23,6 +23,7 @@
 
 使い方
   python sentence.py 動画.mp4 [...] --model c2_B --json      結果を JSON で出す（実験記録アプリから呼ぶ）
+  python sentence.py 動画.mp4 --models c2_B,c9_B_M --json    3クラスのモデルを並べて比べる（all＝学習済みのすべて）
   python sentence.py --dir 文章動画のフォルダ                  フォルダ内をすべて処理
 """
 import argparse
@@ -293,6 +294,9 @@ def result_path(cond, model, video):
     return OUT_DIR / cond / model / f'{LM.file_key(video)}.json'   # フォルダが違う同じ名前の動画を分ける
 
 
+_SEG_CACHE = {}
+
+
 def run(video, cond, model=None, cfg=None, force=False):
     video = Path(video)
     cfg = cfg or config.load()
@@ -302,7 +306,11 @@ def run(video, cond, model=None, cfg=None, force=False):
     if rp.exists() and not force and rp.stat().st_mtime > max(mp.stat().st_mtime, video.stat().st_mtime):
         out = json.loads(rp.read_text(encoding='utf-8'))
         return SG.add_recognition(out, video, cfg, rp)
-    r = seg_model.segment_video(video, model, cfg)               # 文章全体の3クラスの確率と、全体を切った結果
+    key = (str(video.resolve()), model, mp.stat().st_mtime)
+    if key not in _SEG_CACHE:                                      # 同じ動画・モデルは条件が違っても1回だけ予測する
+        _SEG_CACHE.clear()
+        _SEG_CACHE[key] = seg_model.segment_video(video, model, cfg)
+    r = _SEG_CACHE[key]                                            # 文章全体の3クラスの確率と、全体を切った結果
     probs = np.asarray(r['probs'])
     out = {'video': str(video), 'condition': cond, 'title': CONDITIONS[cond], 'model': model,
            'model_title': seg_model.title_of(model), 'frames': r['frames'], 'fps': r['fps'],
@@ -390,6 +398,7 @@ def main():
     ap.add_argument('--dir', default='')
     ap.add_argument('--conditions', default=','.join(CONDITIONS))
     ap.add_argument('--model', default='', help='3クラスのモデル（既定は c2_B か、学習済みのもの）')
+    ap.add_argument('--models', default='', help='比べる3クラスのモデル（カンマ区切り。all＝学習済みのすべて）')
     ap.add_argument('--config', default=None)
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--json', action='store_true', help='結果を JSON で標準出力に出す（ログは標準エラー）')
@@ -405,20 +414,25 @@ def main():
         videos += sorted(p for p in Path(args.dir).expanduser().rglob('*') if p.suffix.lower() in config.VIDEO_EXTS
                          and not p.name.startswith('.'))
     conds = [c.strip() for c in args.conditions.split(',') if c.strip()]
+    if args.models == 'all':
+        models = seg_model.available()
+    else:
+        models = [m.strip() for m in args.models.split(',') if m.strip()] or [args.model or default_model()]
     log = sys.stderr if args.json else sys.stdout
     results = []
     for v in videos:
-        item = {'video': str(v), 'conditions': {}, 'errors': {}}
-        for c in conds:
-            try:
-                item['conditions'][c] = run(v, c, args.model or None, cfg, args.force)
-                r = item['conditions'][c]
-                rec = r.get('recognized') or {}
-                print(f'{v.name} [{CONDITIONS[c]}] 部分 {len(r["regions"])} / 文字 {len(r["segments"])} / 統一 '
-                      + ''.join(x[0] for x in rec.get('unified', [])), file=log)
-            except Exception as e:                                  # 1本の失敗で止めない
-                item['errors'][c] = f'{type(e).__name__}: {e}'
-                print(f'{v.name} [{c}] {item["errors"][c]}', file=log)
+        item = {'video': str(v), 'runs': {}, 'errors': {}}          # runs のキーは「条件|モデル」
+        for m in models:
+            for c in conds:
+                k = f'{c}|{m}'
+                try:
+                    r = item['runs'][k] = run(v, c, m, cfg, args.force)
+                    rec = r.get('recognized') or {}
+                    print(f'{v.name} [{CONDITIONS[c]} / {m}] 部分 {len(r["regions"])} / 文字 {len(r["segments"])} / 統一 '
+                          + ''.join(x[0] for x in rec.get('unified', [])), file=log)
+                except Exception as e:                              # 1本の失敗で止めない
+                    item['errors'][k] = f'{type(e).__name__}: {e}'
+                    print(f'{v.name} [{k}] {item["errors"][k]}', file=log)
         results.append(item)
     if args.json:
         print(json.dumps(results, ensure_ascii=False))

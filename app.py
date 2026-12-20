@@ -196,9 +196,14 @@ def api_settings():
     if request.method == 'PUT':
         dirs = [{'name': d.get('name', '').strip() or Path(d['path']).name, 'path': d['path'].strip()}
                 for d in (request.json or {}).get('eval_dirs', []) if d.get('path', '').strip()]
-        config.save({'eval_dirs': dirs})
+        upd = {'eval_dirs': dirs}
+        if 'tracker_db' in (request.json or {}):
+            upd['tracker_db'] = str(request.json['tracker_db']).strip()
+        config.save(upd)
     dirs = eval_dirs()
-    return jsonify({'eval_dirs': dirs, 'ok': [Path(d['path']).expanduser().is_dir() for d in dirs]})
+    db = config.load().get('tracker_db', '')
+    return jsonify({'eval_dirs': dirs, 'ok': [Path(d['path']).expanduser().is_dir() for d in dirs],
+                    'tracker_db': db, 'tracker_ok': bool(db) and Path(db).expanduser().is_file()})
 
 
 @app.route('/api/conditions')
@@ -273,9 +278,12 @@ def api_judge():
 
 @app.route('/api/summary')
 def api_summary():
+    return jsonify(summary(request.args.get('folder', '')))
+
+
+def summary(folder=''):
     """条件ごとの判定の数と割合（judgments.csv から）"""
     words = read_words()
-    folder = request.args.get('folder', '')
     vids = [(vid, p) for vid, p, f in list_videos() if not folder or f == folder]
     # まだ開いていない動画も、切った結果と正解の単語があれば、読み取れているものを自動で「正しく切れた」にする
     j0 = read_judgments()
@@ -307,7 +315,88 @@ def api_summary():
             a[f'{m}_char_acc'] = float(sum(x['char_acc'] for x in xs) / len(xs)) if xs else None
         out.append({'condition': c, 'title': seg_model.title_of(c), 'judged': n, 'videos': len(ids),
                     **{k: cnt[k] for k in JUDGMENTS}, 'ok_rate': cnt['ok'] / n if n else None, **a})
-    return jsonify(out)
+    return out
+
+
+# ---------------------------------------------------------------- 実験記録アプリの表に反映
+TRACKER_TITLE = '指文字単語分割（3クラス: 静止/動作/遷移）'
+
+
+def _write_row(cols, rows, label, values):
+    """実験記録アプリの表の行 label に {列名: 値} を書く（列・行が無ければ足す。実験記録アプリの write_rows と同じ）"""
+    names = [c['name'] for c in cols]
+    for k in values:
+        if k not in names:
+            cols.append({'name': k, 'count': k in ('正認識', '誤認識', '未検出')})
+            names.append(k)
+            for r in rows:
+                r['values'].append('')
+    row = next((r for r in rows if r['label'] == label), None)
+    if row is None:
+        row = {'label': label, 'values': [''] * len(cols)}
+        rows.append(row)
+    while len(row['values']) < len(cols):
+        row['values'].append('')
+    for k, v in values.items():
+        row['values'][names.index(k)] = '' if v is None else str(v)
+
+
+def reflect(folder=''):
+    """
+    実験記録アプリの実験「指文字単語分割（3クラス）」の表に、条件（学習したモデル）ごとの行を書く
+      目で見た判定：サンプル数（判定した動画）・正認識（正しく切れた）・誤認識（それ以外）・認識率・内訳
+      自動：正解の単語がある動画の 切り方 ○・統一モデル／既存 の 単語 ○・全文字 ○・文字の正解率
+    """
+    import sqlite3
+    db = config.load().get('tracker_db', '')
+    if not db or not Path(db).is_file():
+        raise RuntimeError(f'実験記録アプリのデータが見つかりません: {db or "（未設定）"}（config.json の tracker_db か ⚙設定）')
+    pct = lambda x: None if x is None else round(100 * x, 1)
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    try:
+        e = (con.execute('SELECT * FROM experiments WHERE title=?', (TRACKER_TITLE,)).fetchone()
+             or con.execute("SELECT * FROM experiments WHERE title LIKE '%3クラス%' AND category LIKE '%単語分割%' ORDER BY id").fetchone())
+        if e is None:
+            raise RuntimeError(f'実験「{TRACKER_TITLE}」が実験記録アプリにありません')
+        cols, rows = json.loads(e['columns']), json.loads(e['rows'])
+        written = []
+        for r in summary(folder):
+            if not r['judged'] and not r['auto_videos']:
+                continue
+            v = {'サンプル数': r['judged'], '正認識': r['ok'], '誤認識': r['judged'] - r['ok'], '認識率': pct(r['ok_rate']),
+                 **{f'内訳 {JUDGMENTS[k]}': r[k] for k in ('over', 'under', 'shift')},
+                 '自動 動画': r['auto_videos'], '自動 切り方 ○(%)': pct(r['cut_ok_rate'])}
+            for m, name in CR.COMPARE.items():
+                short = '統一' if m == 'unified' else '既存'
+                v[f'自動 {short} 単語 ○(%)'] = pct(r[f'{m}_word_rate'])
+                v[f'自動 {short} 全文字 ○(%)'] = pct(r[f'{m}_all_rate'])
+                v[f'自動 {short} 文字(%)'] = pct(r[f'{m}_char_acc'])
+            _write_row(cols, rows, f"{r['title']}（{r['condition']}）", v)
+            written.append(r['condition'])
+        if not written:
+            raise RuntimeError('まだ判定した動画がありません')
+        now = datetime.now()
+        note = (e['notes'] or '').rstrip()
+        stamp = (f"[3class の評価ツールで集計 {now.isoformat(timespec='minutes')}] フォルダ {folder or 'すべて'}、条件 {len(written)} 個。"
+                 "正認識＝正しく切れた（目で見た判定。正解の単語と同じ単語が読み取れた動画は自動で正しく切れた）。"
+                 "自動：切り方 ○＝切った本数が単語の文字数の整数倍、単語 ○＝認識した並びの中に正解の単語がある、全文字 ○＝検出した文字が全て正しい")
+        con.execute('UPDATE experiments SET columns=?, rows=?, status=?, notes=?, updated_at=? WHERE id=?',
+                    (json.dumps(cols, ensure_ascii=False), json.dumps(rows, ensure_ascii=False),
+                     '実施中' if e['status'] == '予定' else e['status'], (note + '\n' if note else '') + stamp,
+                     now.isoformat(timespec='seconds'), e['id']))
+        con.commit()
+        return {'experiment': e['title'], 'conditions': written}
+    finally:
+        con.close()
+
+
+@app.route('/api/reflect', methods=['POST'])
+def api_reflect():
+    try:
+        return jsonify(reflect((request.json or {}).get('folder', '')))
+    except RuntimeError as e:
+        return jsonify({'error': str(e)}), 400
 
 
 @app.route('/video/<path:vid>')

@@ -73,6 +73,8 @@ def defaults():
         'char_dynamic': _first([cm / 'dynamic_transformer_*.pt', cm / 'dynamic_*.pt']) if cm else '',
         'char_unified': _first([cm / 'unified_transformer_*.pt', cm / 'unified_*.pt']) if cm else '',
         'flip': False,
+        # 実験記録アプリ（fingerspelling-experiment-tracker）のデータ。📊集計の「表に反映」で書き込む
+        'tracker_db': str(_find(['fingerspelling-experiment-tracker/data/experiments.db'], is_dir=False) or ''),
         'hand_task': '',
         'pose_task': '',
     }

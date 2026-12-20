@@ -127,13 +127,17 @@
   <div class="hint">正しく切れた割合 = 正しく切れた ÷ 判定した動画。記録は results/eval/judgments.csv<br>
     自動：切り方 ○ = 切った本数が単語の文字数の整数倍、単語 ○ = 認識した並びの中に正解の単語が1つでもある、全文字 ○ = 検出した文字が全て正しい（単語の繰り返し）、
     文字 = 文字の正解率の平均（1 − 編集距離 ÷ 正解の並びの長さ）。正解の単語は results/eval/words.csv</div>
-  <div style="text-align:right;margin-top:8px"><button onclick="document.getElementById('summaryModal').classList.remove('show')">閉じる</button></div>
+  <div style="text-align:right;margin-top:8px"><span class="msg" id="reflectMsg"></span>
+    <button onclick="reflectTracker()">📥 実験記録の表に反映</button>
+    <button onclick="document.getElementById('summaryModal').classList.remove('show')">閉じる</button></div>
 </div></div>
 
 <div class="modal-bg" id="settingsModal"><div class="modal">
   <h3>⚙ 評価用の動画のフォルダ</h3>
   <div class="hint" style="margin:0 0 8px">学習に使っていない動画のフォルダを登録します（複数可・サブフォルダも含む）。</div>
   <div id="dirRows"></div>
+  <div class="hint" style="margin:12px 0 4px">実験記録アプリのデータ（📊集計の「表に反映」で書き込む experiments.db）</div>
+  <div class="dir-row"><input type="text" style="flex:1" id="trackerDb"><span class="msg" id="trackerOk" style="width:60px"></span></div>
   <div style="display:flex;justify-content:space-between;margin-top:10px">
     <button onclick="editDirs.push({name:'',path:''}); renderDirs()">＋ フォルダを追加</button>
     <span><button onclick="closeSettings()">閉じる</button> <button class="primary" onclick="saveSettings()">保存</button></span>
@@ -433,11 +437,22 @@ async function openSummary() {
   document.getElementById('summaryModal').classList.add('show');
 }
 
+async function reflectTracker() {
+  const m = document.getElementById('reflectMsg');
+  const r = await fetch('/api/reflect', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                         body: JSON.stringify({folder: document.getElementById('folder').value})});
+  const j = await r.json();
+  m.style.color = r.ok ? '#2e7d32' : '#e53935';
+  m.textContent = r.ok ? `実験「${j.experiment}」の表に ${j.conditions.length} 条件を書きました　` : j.error + '　';
+}
+
 // ---------------- ⚙ 設定
 let editDirs = [], dirOk = [];
 async function openSettings() {
   const d = await (await fetch('/api/settings')).json();
   editDirs = d.eval_dirs.map(x => ({...x})); dirOk = d.ok; renderDirs();
+  document.getElementById('trackerDb').value = d.tracker_db || '';
+  document.getElementById('trackerOk').textContent = d.tracker_ok ? '✓ あり' : '✗ なし';
   document.getElementById('settingsModal').classList.add('show');
 }
 function renderDirs() {
@@ -450,8 +465,9 @@ function renderDirs() {
 function closeSettings() { document.getElementById('settingsModal').classList.remove('show'); }
 async function saveSettings() {
   const d = await (await fetch('/api/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'},
-                                                body: JSON.stringify({eval_dirs: editDirs})})).json();
+                                                body: JSON.stringify({eval_dirs: editDirs, tracker_db: document.getElementById('trackerDb').value})})).json();
   editDirs = d.eval_dirs.map(x => ({...x})); dirOk = d.ok; renderDirs(); loadAll();
+  document.getElementById('trackerOk').textContent = d.tracker_ok ? '✓ あり' : '✗ なし';
 }
 loadAll();
 </script>
