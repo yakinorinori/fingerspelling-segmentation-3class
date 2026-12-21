@@ -109,6 +109,28 @@ def _rec_tag(cfg):
     return '|'.join(tags)
 
 
+def is_done(video, cond, cfg=None):
+    """切った結果が保存してあり、モデル・動画より新しく、認識も今のモデルで済んでいるか（run を呼ばずに確かめる）"""
+    video = Path(video)
+    cfg = cfg or config.load()
+    sp = seg_path(cond, video)
+    if not sp.exists():
+        return False
+    try:
+        mp = legacy.model_file(cond, cfg) if cond in legacy.LEGACY else seg_model.model_path(cond)
+        if sp.stat().st_mtime <= max(mp.stat().st_mtime, video.stat().st_mtime):
+            return False
+    except (OSError, RuntimeError, KeyError):
+        return False
+    if not CR.available(cfg):
+        return True
+    try:
+        out = json.loads(sp.read_text(encoding='utf-8'))
+    except ValueError:
+        return False
+    return bool(out.get('recognized')) and out.get('recognized_tag') == _rec_tag(cfg)
+
+
 def add_recognition(out, video, cfg, sp):
     """切った区間ごとに単体指文字の3モデルで認識して保存する（モデルが変わったら認識し直す）"""
     if not CR.available(cfg):

@@ -27,6 +27,7 @@ import char_recognize as CR
 import config
 import landmarks as LM
 import seg_model
+import legacy
 import segment as SG
 
 app = Flask(__name__)
@@ -200,6 +201,7 @@ def api_settings():
         if 'tracker_db' in (request.json or {}):
             upd['tracker_db'] = str(request.json['tracker_db']).strip()
         config.save(upd)
+        prefetch.poke()                          # フォルダが変わったら見直す
     dirs = eval_dirs()
     db = config.load().get('tracker_db', '')
     return jsonify({'eval_dirs': dirs, 'ok': [Path(d['path']).expanduser().is_dir() for d in dirs],
@@ -252,6 +254,115 @@ def api_segment():
                     'recognized': {m: rec[m] for m in CR.MODELS if m in rec} if rec else None,
                     'top3': rec.get('top3') if rec else None,
                     'auto': auto})
+
+
+# ---------------------------------------------------------------- 先に処理しておく（評価用のフォルダの動画を全条件で切り続ける）
+class Prefetch:
+    """
+    評価用のフォルダの動画を、学習済みの全条件で先に切って・認識しておく（バックグラウンドで続ける）。
+    いま開いている動画のすぐ後ろから順に処理する。1件（動画1本×条件1つ）ずつ run_lock を取るので、
+    画面で開いた動画の処理は、待っても今の1件が終わるまで。全部終わったら少し待って、新しい動画・モデルが無いか見直す
+    """
+    def __init__(self):
+        self.focus = None            # いま開いている動画
+        self.paused = False
+        self.state = {'running': False, 'done': 0, 'total': 0, 'current': '', 'errors': 0, 'last_error': ''}
+        self.failed = {}             # 失敗した（動画・条件・モデルの目印）。同じ目印では繰り返さない
+        self._thread = None
+        self._wake = threading.Event()
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def poke(self):
+        self._wake.set()
+
+    def _order(self, vids):
+        ids = [v for v, _, _ in vids]
+        if self.focus in ids:                         # 開いている動画から後ろ → 前の順
+            i = ids.index(self.focus)
+            return vids[i:] + vids[:i]
+        return vids
+
+    def _sig(self, p, c, cfg, mtimes, tag):
+        """済んだかどうかを覚えておく目印（動画・モデル・単体認識のモデルが変われば変わる）"""
+        return (str(p), c, p.stat().st_mtime, mtimes[c], tag)
+
+    def _loop(self):
+        import time
+        done_sigs = set()
+        while True:
+            if self.paused:
+                self.state['running'] = False
+                self._wake.wait(5)
+                self._wake.clear()
+                continue
+            try:
+                cfg = config.load()
+                conds = seg_model.all_conditions(cfg)
+                def mt(c):
+                    try:
+                        return (legacy.model_file(c, cfg) if c in legacy.LEGACY else seg_model.model_path(c)).stat().st_mtime
+                    except (OSError, RuntimeError, KeyError):
+                        return 0
+                mtimes = {c: mt(c) for c in conds}
+                tag = SG._rec_tag(cfg) if CR.available(cfg) else None
+                focus = self.focus
+                jobs = [(vid, p, c) for vid, p, _ in self._order(list_videos()) for c in conds]
+                pending = []
+                for vid, p, c in jobs:
+                    sig = self._sig(p, c, cfg, mtimes, tag)
+                    if sig in done_sigs:
+                        continue
+                    if SG.is_done(p, c, cfg):              # 前に処理したもの（ファイルを1回だけ見る）
+                        done_sigs.add(sig)
+                    elif self.failed.get(sig) is None:
+                        pending.append((vid, p, c, sig))
+                self.state.update(total=len(jobs), done=len(jobs) - len(pending) - len(self.failed), running=bool(pending))
+                if not pending:                            # 全部済んだ → 少し待って、新しい動画・モデルが無いか見直す
+                    self.state['current'] = ''
+                    self._wake.wait(30)
+                    self._wake.clear()
+                    continue
+                for vid, p, c, sig in pending:
+                    if self.paused or self.focus != focus:  # 止めた・別の動画を開いた → 順番を作り直す
+                        break
+                    self.state['current'] = f'{vid} [{c}]'
+                    try:
+                        with run_lock:
+                            SG.run(p, c, cfg)
+                        done_sigs.add(sig)
+                        self.state['done'] += 1
+                    except Exception as e:                 # 1件の失敗で止めない（同じ動画・モデルでは繰り返さない）
+                        self.failed[sig] = True
+                        self.state['errors'] = len(self.failed)
+                        self.state['last_error'] = f'{vid} [{c}] {type(e).__name__}: {e}'
+                        print('先に処理: ' + self.state['last_error'])
+                    if self._wake.is_set():                # 設定が変わった → 作り直す
+                        self._wake.clear()
+                        break
+            except Exception as e:
+                self.state['last_error'] = f'{type(e).__name__}: {e}'
+                time.sleep(10)
+
+
+prefetch = Prefetch()
+
+
+@app.route('/api/prefetch', methods=['GET', 'POST'])
+def api_prefetch():
+    """先に処理する状況（POST で {focus: 開いた動画, paused: true/false}）"""
+    if request.method == 'POST':
+        d = request.json or {}
+        if 'focus' in d:
+            prefetch.focus = d['focus']
+        if 'paused' in d:
+            prefetch.paused = bool(d['paused'])
+        prefetch.poke()
+    prefetch.start()
+    return jsonify({**prefetch.state, 'paused': prefetch.paused})
 
 
 @app.route('/api/word', methods=['PUT'])
@@ -419,4 +530,5 @@ if __name__ == '__main__':
     print(f'学習済みの条件: {", ".join(seg_model.available()) or "まだありません（python train.py）"}')
     import legacy
     print(f'既存手法: {", ".join(legacy.available(config.load())) or "見つかりません（config.json の word_division_repo・old3_model・old2_model）"}')
+    prefetch.start()                             # 評価用のフォルダの動画を先に切っておく（ずっと続ける）
     app.run(host='127.0.0.1', port=5010, debug=False, threaded=True)

@@ -81,6 +81,7 @@
   <div class="progress">
     <div class="txt" id="progTxt">－</div>
     <div class="bar"><div id="progBar" style="width:0"></div></div>
+    <div class="txt" style="font-size:11px;color:#667;margin:3px 0 0" id="pfTxt"></div>
   </div>
   <button onclick="openSummary()">📊 集計</button>
   <button onclick="openSettings()">⚙ 設定</button>
@@ -190,10 +191,24 @@ function renderProgress() {
   document.getElementById('progBar').style.width = (total ? 100 * done / total : 0) + '%';
 }
 
+// ---------------- 先に処理（評価用のフォルダの動画を全条件で切り続ける。開いた動画の後ろから）
+async function prefetchStatus(body) {
+  const r = await fetch('/api/prefetch', body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {});
+  const s = await r.json();
+  const pct = s.total ? Math.round(100 * s.done / s.total) : 0;
+  document.getElementById('pfTxt').innerHTML = `先に処理 ${s.done} / ${s.total}（${pct}%）` +
+    (s.paused ? '　⏸ 止めています' : s.running ? `　処理中：${esc(s.current)}` : (s.total && s.done >= s.total ? '　すべて済み' : '')) +
+    (s.errors ? `　<span style="color:#e53935" title="${esc(s.last_error)}">失敗 ${s.errors}</span>` : '') +
+    `　<a href="#" onclick="prefetchStatus({paused: ${!s.paused}}); return false">${s.paused ? '▶ 続ける' : '⏸ 止める'}</a>`;
+}
+prefetchStatus();
+setInterval(prefetchStatus, 5000);
+
 // ---------------- 動画を開く（条件ごとに切る。保存してあればすぐ）
 async function openVideo(id) {
   if (loading || !id) return;
   loading = true; current = id; results = {}; active = 0;
+  prefetchStatus({focus: id});                // 先に処理する順番を、開いた動画の後ろからにする
   renderList(); window.scrollTo({top: 0});
   document.getElementById('vname').textContent = id;
   showWord();
