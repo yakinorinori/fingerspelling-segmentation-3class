@@ -4,7 +4,8 @@
 #   Mac がスリープしないようにする（このウィンドウを閉じるか Ctrl+C で止まる）
 #   はじめに一度だけ：brew install cloudflared ／ python app.py --password
 cd "$(dirname "$0")"
-PY="${PYTHON:-python}"
+PY="${PYTHON:-$(command -v python || command -v python3)}"
+if [ -z "$PY" ]; then echo "python が見つかりません（venv を有効にしてください）"; exit 1; fi
 if ! command -v cloudflared >/dev/null 2>&1; then
   echo "cloudflared がありません：brew install cloudflared"; exit 1
 fi
