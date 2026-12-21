@@ -99,11 +99,13 @@ KANA = re.compile(r'[ぁ-ゖァ-ヺー]+')
 
 
 # 小さい文字は普通の文字として扱う（指文字では同じ形のため）。例：りょこう → りよこう
+# カタカナはひらがなと同じに扱う（ア→あ。半角カタカナも）。ー はそのまま
+KATA = {c: c - 0x60 for c in range(0x30A1, 0x30F7)}
 SMALL = str.maketrans('ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ', 'あいうえおつやゆよわかけアイウエオツヤユヨワカケ')
 
 
 def norm_word(w):
-    return unicodedata.normalize('NFC', str(w or '')).replace(' ', '').replace('　', '').translate(SMALL)
+    return unicodedata.normalize('NFKC', str(w or '')).translate(KATA).replace(' ', '').replace('　', '').translate(SMALL)
 
 
 def candidate_word(video_id):

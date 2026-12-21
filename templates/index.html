@@ -290,9 +290,9 @@ function autoHtml(r) {
   if (!rec) return '<div class="auto"><div class="msg">単体指文字の3モデルが見つからないので認識していません（config.json の char_*）</div></div>';
   const a = r.auto;
   const badge = ok => ok === null || ok === undefined ? '<span class="badge na">－</span>' : `<span class="badge ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</span>`;
-  // 小さい文字は普通の文字として扱う（りょこう → りよこう）
+  // 小さい文字は普通の文字、カタカナはひらがなとして扱う（りょこう → りよこう、ア → あ）
   const SM = {'ぁ':'あ','ぃ':'い','ぅ':'う','ぇ':'え','ぉ':'お','っ':'つ','ゃ':'や','ゅ':'ゆ','ょ':'よ','ゎ':'わ'};
-  const str = m => rec[m] ? rec[m].map(x => x[0]).join('').replace(/[ぁぃぅぇぉっゃゅょゎ]/g, c => SM[c]) : '';
+  const str = m => rec[m] ? rec[m].map(x => x[0]).join('').normalize('NFKC').replace(/[\u30A1-\u30F6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60)).replace(/[ぁぃぅぇぉっゃゅょゎ]/g, c => SM[c]) : '';
   const accTxt = j => `<span class="msg">文字の正解率 ${Math.round(j.char_acc * 100)}%${j.target !== a.word ? `（正解の並び「${esc(j.target)}」）` : ''}</span>`;
   const allTxt = j => `<span class="msg" style="margin-left:8px">全文字</span>${badge(j.all_ok)}`;
   const posTxt = j => j.found !== null && j.found !== undefined ? `<span class="msg">（${j.found + 1}〜${j.found + [...a.word].length} 本目）</span>` : '';
