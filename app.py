@@ -3,6 +3,8 @@
 評価ツール：評価用の動画を条件ごとのモデルで切り、切り出した動画を見て「正しく切れたか」を判定して記録する
 
   python app.py            → http://localhost:5010
+  python app.py --password パスワードを決める（外から使うとき。決めると、ログインしないと開けない）
+  ./remote.sh              外出先の iPhone から使う：評価ツール＋Cloudflare Tunnel を起動して URL を出す
 
 判定（条件ごと・動画ごと）
   1 正しく切れた    切り出した動画のそれぞれに、指文字が1文字ずつ入っている
@@ -31,6 +33,75 @@ import legacy
 import segment as SG
 
 app = Flask(__name__)
+
+
+# ---------------------------------------------------------------- パスワード（外から使うとき）
+def _secret_key():
+    p = config.RESULT_DIR / '.secret_key'
+    if not p.exists():
+        import secrets
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(secrets.token_hex(32))
+    return p.read_text().strip()
+
+
+app.secret_key = _secret_key()
+app.config.update(PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30, SESSION_COOKIE_SAMESITE='Lax')
+_fails = {}                      # IP → 失敗した時刻のリスト（続けて間違えたら少し待たせる）
+
+
+def _client_ip():
+    return request.headers.get('CF-Connecting-IP') or request.remote_addr or ''
+
+
+@app.before_request
+def _require_login():
+    from flask import redirect, session
+    if not config.load().get('password_hash') or request.endpoint in ('login', 'static'):
+        return None
+    if session.get('ok'):
+        return None
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'ログインしてください'}), 401
+    return redirect('/login?next=' + request.full_path)
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    import time
+    from flask import redirect, session
+    from werkzeug.security import check_password_hash
+    msg = ''
+    ip = _client_ip()
+    now = time.time()
+    _fails[ip] = [t for t in _fails.get(ip, []) if now - t < 600]
+    if request.method == 'POST':
+        if len(_fails[ip]) >= 5:
+            msg = '続けて間違えたので、10分ほど待ってから入れてください'
+        elif check_password_hash(config.load().get('password_hash', ''), request.form.get('password', '')):
+            session.permanent = True
+            session['ok'] = True
+            nxt = request.args.get('next', '/')
+            return redirect(nxt if nxt.startswith('/') and not nxt.startswith('//') else '/')
+        else:
+            _fails[ip].append(now)
+            time.sleep(1)
+            msg = 'パスワードが違います'
+    return f'''<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>ログイン</title>
+<style>body{{font-family:-apple-system,'Hiragino Sans',sans-serif;background:#f4f5f7;display:flex;justify-content:center;padding-top:18vh}}
+form{{background:#fff;padding:24px;border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,.1);width:min(340px,90vw)}}
+input,button{{font-size:17px;width:100%;padding:10px;margin-top:10px;border-radius:8px;border:1px solid #c9ced6;box-sizing:border-box}}
+button{{background:#3d7be0;color:#fff;border-color:#3d7be0}}p{{color:#e53935;font-size:14px}}</style></head>
+<body><form method="post"><b>✂️ 単語分割の評価</b><input type="password" name="password" placeholder="パスワード" autofocus
+autocomplete="current-password"><button>ログイン</button><p>{msg}</p></form></body></html>'''
+
+
+@app.route('/logout')
+def logout():
+    from flask import redirect, session
+    session.clear()
+    return redirect('/login')
 EVAL_DIR = config.RESULT_DIR / 'eval'
 JUDGE_CSV = EVAL_DIR / 'judgments.csv'
 WORDS_CSV = EVAL_DIR / 'words.csv'
@@ -525,6 +596,25 @@ def serve_clip(cond, stem, name):
 
 
 if __name__ == '__main__':
+    import argparse
+    import getpass
+    ap = argparse.ArgumentParser(description='単語分割の評価ツール')
+    ap.add_argument('--password', action='store_true', help='パスワードを決める（外から使うとき）')
+    ap.add_argument('--no-password', action='store_true', help='パスワードをやめる')
+    ap.add_argument('--require-password', action='store_true', help='パスワードが無ければ起動しない（remote.sh から）')
+    args = ap.parse_args()
+    if args.password:
+        from werkzeug.security import generate_password_hash
+        pw = getpass.getpass('パスワード: ')
+        if not pw or pw != getpass.getpass('もう一度: '):
+            raise SystemExit('パスワードが空か、2回が違います')
+        config.save({'password_hash': generate_password_hash(pw)})
+        raise SystemExit('パスワードを決めました（config.json に暗号化して保存）。python app.py で起動してください')
+    if args.no_password:
+        config.save({'password_hash': ''})
+        raise SystemExit('パスワードをやめました')
+    if args.require_password and not config.load().get('password_hash'):
+        raise SystemExit('外から使うときはパスワードが要ります：python app.py --password')
     print(config.show(config.load()))
     print('評価用のフォルダ: ' + (', '.join(f"{d['name']}={d['path']}" for d in eval_dirs()) or 'まだありません（画面の ⚙設定 で登録）'))
     print(f'学習済みの条件: {", ".join(seg_model.available()) or "まだありません（python train.py）"}')

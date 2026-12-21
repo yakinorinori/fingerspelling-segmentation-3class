@@ -2,6 +2,8 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>単語分割の評価（3クラス）</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -71,6 +73,37 @@
   th, td { border-bottom: 1px solid #e3e6eb; padding: 5px 6px; text-align: right; }
   th:first-child, td:first-child { text-align: left; }
   .dir-row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
+  /* ---- スマホ（iPhone）：1列にして、動画一覧は ☰ で開く。下に 前・次・切った動画の再生 のボタン ---- */
+  .mobile-only { display: none; }
+  .bottombar { display: none; }
+  @media (max-width: 820px) {
+    body { padding: 0 8px calc(70px + env(safe-area-inset-bottom)); }
+    .mobile-only { display: inline-block; }
+    .top { gap: 6px; padding: 6px 0; flex-wrap: wrap; }
+    .top h1 { font-size: 15px; }
+    .top .progress { order: 9; flex-basis: 100%; padding: 4px 8px; }
+    .progress .txt { font-size: 11px; }
+    .progress .txt b { font-size: 14px; }
+    .layout { grid-template-columns: 1fr; }
+    .layout > .list { display: none; position: fixed; inset: 0; z-index: 40; max-height: none; border-radius: 0;
+                      padding-top: calc(12px + env(safe-area-inset-top)); }
+    body.show-list .layout > .list { display: block; }
+    .layout > .list .hint { display: none; }
+    .item { font-size: 15px; padding: 10px 8px; }
+    video.main { max-height: 32vh; }
+    .vtitle { font-size: 13px; }
+    .wordrow input { flex: 1; width: auto; font-size: 17px; }
+    .track .lb { width: 46px; }
+    .clip video { height: 96px; }
+    .judge button { font-size: 15px; padding: 10px 10px; flex: 1 1 40%; }
+    .judge input { font-size: 16px; flex-basis: 100%; }
+    .auto .lb { width: 110px; }
+    .auto .row { flex-wrap: wrap; }
+    input, select { font-size: 16px; }          /* iPhone で入力時に拡大されないように */
+    .bottombar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; gap: 6px; background: #fff;
+                 padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); box-shadow: 0 -1px 6px rgba(0,0,0,.12); }
+    .bottombar button { flex: 1; font-size: 16px; padding: 11px 4px; }
+  }
   .flash { position: fixed; left: 50%; top: 14px; transform: translateX(-50%); background: rgba(0,0,0,.78); color: #fff;
            padding: 7px 14px; border-radius: 8px; font-size: 13px; z-index: 60; display: none; }
 </style>
@@ -83,6 +116,7 @@
     <div class="bar"><div id="progBar" style="width:0"></div></div>
     <div class="txt" style="font-size:11px;color:#667;margin:3px 0 0" id="pfTxt"></div>
   </div>
+  <button class="mobile-only" onclick="toggleList()">☰ 動画</button>
   <button onclick="openSummary()">📊 集計</button>
   <button onclick="openSettings()">⚙ 設定</button>
 </div>
@@ -90,6 +124,7 @@
 <div class="layout">
   <div class="panel list">
     <div class="head">
+      <button class="mobile-only" onclick="toggleList(false)">✕ 閉じる</button>
       <select id="folder" onchange="renderList(); renderProgress()"></select>
       <label><input type="checkbox" id="hideDone" onchange="renderList()"> 判定済みを隠す</label>
       <label title="条件の名前を隠し、並び順を動画ごとに入れ替える（思い込みで判定しないように）">
@@ -115,7 +150,7 @@
         <button onclick="saveWord()">保存（Enter）</button>
         <span class="msg" id="wordmsg"></span>
       </div>
-      <video class="main" id="player" controls preload="auto"></video>
+      <video class="main" id="player" controls playsinline preload="auto"></video>
       <div class="tracks" id="tracks"></div>
     </div>
     <div class="cards" id="cards"></div>
@@ -145,8 +180,16 @@
   </div>
 </div></div>
 <div class="flash" id="flash"></div>
+<div class="bottombar">
+  <button onclick="go(-1)">◀ 前</button>
+  <button onclick="playClips()">▶ 切った動画</button>
+  <button onclick="go(1)">次 ▶</button>
+</div>
 
 <script>
+// ログインが切れたら（外から使うとき）ログインの画面へ
+const _fetch = window.fetch;
+window.fetch = async (...a) => { const r = await _fetch(...a); if (r.status === 401) location.href = '/login?next=/'; return r; };
 const JUDGMENTS = {{ judgments | tojson }};
 const JKEYS = {{ judgment_keys | tojson }};
 const MODELS = {{ models | tojson }};            // 比べる認識方法（統一モデル・既存の組み合わせ）
@@ -179,7 +222,7 @@ function renderList() {
   el.innerHTML = list.map(v => `<div class="item ${v.id === current ? 'active' : ''}" data-id="${esc(v.id)}" title="${esc(v.id)}">
       <span>${esc(v.name)}</span><span class="st">${v.judged >= v.conditions && v.conditions ? '<span class="done">✓</span>' : ''}${v.judged}/${v.conditions}</span></div>`).join('')
     || '<div class="msg">動画がありません。⚙ 設定で評価用のフォルダを登録してください</div>';
-  el.querySelectorAll('.item').forEach(it => it.onclick = () => openVideo(it.dataset.id));
+  el.querySelectorAll('.item').forEach(it => it.onclick = () => { toggleList(false); openVideo(it.dataset.id); });
 }
 function renderProgress() {
   const f = document.getElementById('folder').value;
@@ -427,6 +470,13 @@ document.addEventListener('keydown', e => {
   else if (k === '[' || k === 'p' || k === 'P') { e.preventDefault(); go(-1); }
 });
 document.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
+function toggleList(show) {
+  document.body.classList.toggle('show-list', show);
+  if (document.body.classList.contains('show-list')) {
+    const a = document.querySelector('.item.active');
+    if (a) a.scrollIntoView({block: 'center'});
+  }
+}
 function go(dir) {
   const ids = shown().map(v => v.id), i = ids.indexOf(current);
   const j = i < 0 ? 0 : i + dir;

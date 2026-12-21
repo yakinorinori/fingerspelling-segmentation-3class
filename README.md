@@ -156,3 +156,23 @@ python sentence.py --dir 文章動画のフォルダ         # フォルダ内�
 ```
 
 結果は `results/sentence/<条件>/<モデル>/`、切った動画は `results/clips/sentence/` に保存する（モデルか動画が新しくなったら作り直す）。
+
+## 外出先の iPhone から判定する（Cloudflare Tunnel＋パスワード）
+
+研究室の Mac で評価ツールを動かしたまま、iPhone の Safari から判定する。動画・モデル・記録はすべて Mac に置いたまま。
+
+はじめに一度だけ（研究室の Mac で）
+```bash
+brew install cloudflared
+python app.py --password        # パスワードを決める（config.json に暗号化して保存。やめるときは --no-password）
+```
+
+出かける前に（研究室の Mac で）
+```bash
+./remote.sh                     # 評価ツール＋トンネルを起動し、iPhone で開く URL（https://〜.trycloudflare.com）を出す
+```
+- URL は `results/remote_url.txt` にも保存される。iPhone で開いてパスワードでログイン（30日間は入れたまま）
+- remote.sh が動いている間は Mac がスリープしない（ウィンドウを閉じるか Ctrl+C で止まる）。トンネルが切れたら自動で張り直すが、そのときは URL が変わる
+- パスワードを続けて5回間違えると、10分間入れない
+- スマホの画面では、動画の一覧は上の「☰ 動画」で開く。下の「◀ 前」「▶ 切った動画」「次 ▶」と、条件ごとの 1〜4 の大きなボタンで判定する
+- 先に処理は Mac で動き続けるので、iPhone では切り終わった動画をすぐ見られる
