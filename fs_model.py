@@ -156,10 +156,31 @@ def sentence_annotation_path(cfg):
     if p and Path(p).expanduser().is_file():
         return Path(p).expanduser()
     for base in config._bases():
-        c = base / 'Fingerspelling-word-division' / 'skeleton' / 'annotation_output' / 'sentence_fs.json'
-        if c.is_file():
-            return c
+        for name in ('Fingerspelling-word-division', 'fingerspelling-word-division'):
+            c = base / name / 'skeleton' / 'annotation_output' / 'sentence_fs.json'
+            if c.is_file():
+                return c
     return None
+
+
+def sentence_dirs(ap):
+    """
+    文章映像のフォルダ {呼び名: パス}（アノテーションの画面の ⚙設定。保存していなければ、画面と同じ既定
+    ＝ Fingerspelling/Video/sign_scene_movie。呼び名はフォルダ名）
+    """
+    st = ap.parent / 'sentence_settings.json'
+    if st.exists():
+        try:
+            dirs = json.loads(st.read_text(encoding='utf-8')).get('dirs') or []
+            if dirs:
+                return {d['name']: Path(d['path']).expanduser() for d in dirs}
+        except (OSError, ValueError):
+            pass
+    for parent in list(ap.parents)[:6]:
+        for c in (parent / 'Fingerspelling' / 'Video' / 'sign_scene_movie', parent / 'Video' / 'sign_scene_movie'):
+            if c.is_dir():
+                return {c.name: c}
+    return {}
 
 
 def sentence_items(cfg, include_auto=True):
@@ -168,10 +189,7 @@ def sentence_items(cfg, include_auto=True):
     if ap is None:
         return []
     data = json.loads(ap.read_text(encoding='utf-8'))
-    st = ap.parent / 'sentence_settings.json'
-    dirs = {}
-    if st.exists():
-        dirs = {d['name']: Path(d['path']).expanduser() for d in json.loads(st.read_text(encoding='utf-8')).get('dirs', [])}
+    dirs = sentence_dirs(ap)
     out = []
     for vid, d in sorted(data.items()):
         if not d.get('done') or (d.get('auto') and not include_auto):

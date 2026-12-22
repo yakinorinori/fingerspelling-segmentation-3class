@@ -87,11 +87,16 @@ def show(cfg, include_auto=True):
     ap = F.sentence_annotation_path(cfg)
     print(f'  区間のファイル: {ap or "（見つかりません：config.json の sentence_annotation）"}')
     if ap:
-        st = ap.parent / 'sentence_settings.json'
-        dirs = json.loads(st.read_text(encoding='utf-8')).get('dirs', []) if st.exists() else []
-        for d in dirs:
-            print(f'  映像のフォルダ: {d["path"]}  {ok(d["path"])}（呼び名 {d["name"]}）')
+        dirs = F.sentence_dirs(ap)
+        for name, path in dirs.items():
+            print(f'  映像のフォルダ: {path}  {ok(path)}（呼び名 {name}）')
+        if not dirs:
+            print('  映像のフォルダ: （見つかりません：アノテーションの画面の ⚙設定で保存してください）')
         data = json.loads(ap.read_text(encoding='utf-8'))
+        names = Counter(v.partition('/')[0] for v, d in data.items() if d.get('done'))
+        for name, n in names.items():
+            if name not in dirs:
+                print(f'  ✗ 呼び名「{name}」の映像 {n} 本：フォルダが分かりません（アノテーションの ⚙設定と合っていない）')
         items = F.sentence_items(cfg, include_auto)
         done = [v for v, d in data.items() if d.get('done')]
         print(f'  完了 {len(done)} 本 → 学習に使う {len(items)} 本'
@@ -151,7 +156,9 @@ def main():
           f' / 仮の正解：単体指文字 {sum(1 for e in extra if e["source"] == "single")} 本・正解の無い単語 {sum(1 for e in extra if e["source"] == "word_pseudo")} 本'
           f'・高速など {sum(1 for e in extra if e["source"] == "word_fast")} 本')
     if not sent:
-        raise SystemExit('文章のアノテーションが見つかりません（config.json の sentence_annotation か、隣の Fingerspelling-word-division）')
+        ap_ = F.sentence_annotation_path(cfg)
+        raise SystemExit('文章のアノテーションのファイルが見つかりません（config.json の sentence_annotation に sentence_fs.json の場所を書く）'
+                         if ap_ is None else f'{ap_} に完了した映像が無いか、映像のフォルダが見つかりません（python train_fs.py --show で確かめる）')
 
     out_dir = config.RESULT_DIR / f'fs_{datetime.now():%Y%m%d_%H%M%S}'
     out_dir.mkdir(parents=True, exist_ok=True)
