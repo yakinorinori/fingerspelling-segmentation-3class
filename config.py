@@ -75,7 +75,7 @@ def defaults():
         'flip': False,
         # 実験記録アプリ（fingerspelling-experiment-tracker）のデータ。📊集計の「表に反映」で書き込む
         'password_hash': '',          # python app.py --password で決める（外から使うとき）
-        'tracker_db': str(_find(['fingerspelling-experiment-tracker/data/experiments.db'], is_dir=False) or ''),
+        'tracker_db': str(_find(['fingerspelling-experiment-tracker/data/experiments.db', 'experiment_tracker/data/experiments.db'], is_dir=False) or ''),
         'hand_task': '',
         'pose_task': '',
     }
