@@ -227,6 +227,10 @@ def extra_videos(cfg):
             out += [(p, 'single') for p in sorted(root.rglob('*')) if p.suffix.lower() in config.VIDEO_EXTS and not p.name.startswith('.')]
     if cfg.get('fs_word_pseudo', True):
         out += [(p, 'word_pseudo') for p in unlabeled_word_videos(cfg)]
+    for d in cfg.get('fs_word_dirs') or []:                       # 正解の無い単語の動画（高速など）
+        root = Path(d).expanduser()
+        if root.is_dir():
+            out += [(p, 'word_fast') for p in sorted(root.rglob('*')) if p.suffix.lower() in config.VIDEO_EXTS and not p.name.startswith('.')]
     return out
 
 

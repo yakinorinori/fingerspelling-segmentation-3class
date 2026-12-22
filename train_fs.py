@@ -108,6 +108,12 @@ def show(cfg, include_auto=True):
         print(f'  3クラスの正解がある {len(F.word_items(cfg))} 本を使う')
         print(f'  正解が無い {len(un)} 本' + ('も、3クラスのモデルで仮の正解を作って使う（fs_word_pseudo）' if cfg.get('fs_word_pseudo', True) and un else
                                           '' if not un else 'は使わない（fs_word_pseudo: false）'))
+    print('■ 指文字の単語の動画（正解なし。3クラスのモデルで仮の正解を作る。config.json の fs_word_dirs）')
+    if not cfg.get('fs_word_dirs'):
+        print('  （未設定）')
+    for d in cfg.get('fs_word_dirs') or []:
+        n = sum(1 for p in Path(d).expanduser().rglob('*') if p.suffix.lower() in config.VIDEO_EXTS) if Path(d).expanduser().is_dir() else 0
+        print(f'  動画のフォルダ: {d}  {ok(d)}  {n} 本')
     print('■ 単体指文字の学習の動画（正解なし。3クラスのモデルで仮の正解を作る。config.json の fs_extra_dirs）')
     extra = cfg.get('fs_extra_dirs') or []
     if not extra:
@@ -142,7 +148,8 @@ def main():
     words = F.word_items(cfg)
     extra = F.extra_items(cfg, seg_cond)
     print(f'文章映像 {len(sent)} 本（うち自動で指文字なし {sum(1 for s in sent if s["auto"])} 本）/ 指文字の単語 {len(words)} 本'
-          f' / 仮の正解：単体指文字 {sum(1 for e in extra if e["source"] == "single")} 本・正解の無い単語 {sum(1 for e in extra if e["source"] == "word_pseudo")} 本')
+          f' / 仮の正解：単体指文字 {sum(1 for e in extra if e["source"] == "single")} 本・正解の無い単語 {sum(1 for e in extra if e["source"] == "word_pseudo")} 本'
+          f'・高速など {sum(1 for e in extra if e["source"] == "word_fast")} 本')
     if not sent:
         raise SystemExit('文章のアノテーションが見つかりません（config.json の sentence_annotation か、隣の Fingerspelling-word-division）')
 
