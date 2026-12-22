@@ -155,6 +155,8 @@ python sentence.py 動画.mp4 --model c2_B          # 1本（--json で結果を
 python sentence.py --dir 文章動画のフォルダ         # フォルダ内をすべて
 ```
 
+見つけた指文字の部分は、前後に1文字分（学習データの文字区間の長さの中央値）ずつ広げてから切る（速く表した単語の端が削れないように。広げた分は遷移になれば文字にはならない）。
+
 結果は `results/sentence/<条件>/<モデル>/`、切った動画は `results/clips/sentence/` に保存する（モデルか動画が新しくなったら作り直す）。
 
 ## 外出先の iPhone から判定する（Cloudflare Tunnel＋パスワード）

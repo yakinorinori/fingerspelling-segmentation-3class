@@ -12,7 +12,8 @@
               2. 動画ごとに「指文字／それ以外」の2状態の隠れマルコフモデルを当てはめる（EM で動画ごとに学習。
                  状態ごとの指文字らしさの平均・分散、右手が見えない割合、状態の移りやすさをその動画から求めるので、
                  閾値を決め打ちしない）。指文字らしさの平均が大きい方の状態を「指文字」とし、続くフレームを指文字の部分とする
-              3. 指文字の部分ごとに、3クラス＋HSMM で1文字ずつに切る
+              3. 見つけた部分を前後に1文字分（学習データの文字区間の長さの中央値）ずつ広げる（速く表した単語の端が削れないように）
+              4. 指文字の部分ごとに、3クラス＋HSMM で1文字ずつに切る
   s_lh_loc3class 左手＋指文字らしさ→3クラスで切る
               両手を使う手話は左手が上がって動き、片手の手話は指文字の位置から外れることが多い。そこで
               右手の指文字らしさ（上と同じ）と、Pose から取る左手の手がかり（左手首の高さ・速さ・両手の距離・両手の動きのそろい方）を並べ、
@@ -295,6 +296,28 @@ def result_path(cond, model, video):
 
 
 _SEG_CACHE = {}
+VERSION = 2          # 結果の作り方を変えたら上げる（前の結果は作り直す）。2：見つけた部分の前後を広げる
+
+
+def widen(regions, margin, T):
+    """
+    見つけた指文字の部分を前後に margin フレームずつ広げる（重なったらつなぐ）。
+    速く表した単語は、手の位置が指文字の位置に入っている時間が短く、HMM で部分の端が削れやすいため。
+    広げた分は 3クラス＋HSMM で切るときに遷移になれば文字にはならない（端の遷移の長さは自由）
+    """
+    out = []
+    for a, b in regions:
+        a, b = max(0, a - margin), min(T, b + margin)
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def margin_of(pack, cfg):
+    """広げる幅＝学習データの文字区間の長さの中央値（1文字分。モデルを学習したときの値。決め打ちしない）"""
+    return int((pack.get('cfg') or {}).get('char_window') or cfg.get('char_window') or SF.char_window(cfg))
 
 
 def run(video, cond, model=None, cfg=None, force=False):
@@ -305,14 +328,15 @@ def run(video, cond, model=None, cfg=None, force=False):
     rp = result_path(cond, model, video)
     if rp.exists() and not force and rp.stat().st_mtime > max(mp.stat().st_mtime, video.stat().st_mtime):
         out = json.loads(rp.read_text(encoding='utf-8'))
-        return SG.add_recognition(out, video, cfg, rp)
+        if out.get('version') == VERSION:
+            return SG.add_recognition(out, video, cfg, rp)
     key = (str(video.resolve()), model, mp.stat().st_mtime)
     if key not in _SEG_CACHE:                                      # 同じ動画・モデルは条件が違っても1回だけ予測する
         _SEG_CACHE.clear()
         _SEG_CACHE[key] = seg_model.segment_video(video, model, cfg)
     r = _SEG_CACHE[key]                                            # 文章全体の3クラスの確率と、全体を切った結果
     probs = np.asarray(r['probs'])
-    out = {'video': str(video), 'condition': cond, 'title': CONDITIONS[cond], 'model': model,
+    out = {'version': VERSION, 'video': str(video), 'condition': cond, 'title': CONDITIONS[cond], 'model': model,
            'model_title': seg_model.title_of(model), 'frames': r['frames'], 'fps': r['fps'],
            'letter_prob': np.round(probs[:, 1] + probs[:, 2], 3).tolist() if len(probs) else []}
     if cond == 's_3class':
@@ -334,8 +358,11 @@ def run(video, cond, model=None, cfg=None, force=False):
             out['left_height'] = [None if not np.isfinite(v) else round(float(v), 3) for v in left[:, 0]]
         else:
             post, is_fs, info = fs_hmm(like)
-        regions = D.runs(is_fs) if len(is_fs) else []
         pack = seg_model.load(model)
+        found = D.runs(is_fs) if len(is_fs) else []
+        margin = margin_of(pack, cfg)
+        regions = widen(found, margin, len(is_fs))                 # 前後に1文字分ずつ広げる
+        out.update({'regions_found': [[int(a), int(b)] for a, b in found], 'margin': margin})
         segs = []
         for a, b in regions:                                       # 指文字の部分ごとに1文字ずつに切る
             s, _ = D.decode(probs[a:b], pack['durations'])
