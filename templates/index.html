@@ -137,6 +137,8 @@
       <label><input type="checkbox" id="hideDone" onchange="renderList()"> 判定済みを隠す</label>
       <label title="条件の名前を隠し、並び順を動画ごとに入れ替える（思い込みで判定しないように）">
         <input type="checkbox" id="blind" onchange="renderCards()"> 条件名を隠す</label>
+      <label title="正解の単語とすべての条件の判定がそろったら、次の動画へ進む（そろっている動画を見直すときは進まない）">
+        <input type="checkbox" id="autoNext" checked onchange="try { localStorage.setItem('autoNext', this.checked ? '1' : '0') } catch (e) {}"> 記録が終わったら次へ</label>
     </div>
     <div id="list"></div>
     <div class="hint">
@@ -146,7 +148,8 @@
       ↑ ↓ 条件を選ぶ　C 切った動画を順に再生<br>
       W 正解の単語を入力（Enter で保存）<br>
       Space 元の動画の再生・停止<br>
-      ] / N 次の動画　[ / P 前の動画
+      ] / N 次の動画　[ / P 前の動画<br>
+      正解の単語とすべての判定がそろうと次の動画へ（そろった動画を見直すときは進まない）
     </div>
   </div>
 
@@ -254,10 +257,12 @@ async function prefetchStatus(body) {
 }
 prefetchStatus();
 setInterval(prefetchStatus, 5000);
+try { if (localStorage.getItem('autoNext') === '0') document.getElementById('autoNext').checked = false; } catch (e) {}
 
 // ---------------- 動画を開く（条件ごとに切る。保存してあればすぐ）
 async function openVideo(id) {
   if (loading || !id) return;
+  clearTimeout(autoNextTimer);
   loading = true; current = id; results = {}; active = 0;
   prefetchStatus({focus: id});                // 先に処理する順番を、開いた動画の後ろからにする
   renderList(); window.scrollTo({top: 0});
@@ -327,6 +332,7 @@ function showWord() {
 async function saveWord() {
   const v = curVideo(); if (!v) return;
   const word = document.getElementById('word').value.trim();
+  const wasComplete = isComplete();
   const r = await (await fetch('/api/word', {method: 'PUT', headers: {'Content-Type': 'application/json'},
                                             body: JSON.stringify({video: v.id, word})})).json();
   if (!r.ok) { flash('保存できませんでした'); return; }
@@ -341,6 +347,7 @@ async function saveWord() {
   v.judged = order.filter(x => results[x] && results[x].judgment).length;
   renderList();
   renderCards(); flash(word ? `正解「${word}」を保存しました` : '正解を消しました');
+  if (current === v.id) maybeAutoNext(wasComplete);
 }
 function topText(r, k) {
   if (!r.top3) return '';
@@ -392,9 +399,25 @@ function setActive(i) {
   document.querySelectorAll('.card').forEach(c => c.classList.toggle('active', +c.dataset.i === active));
   document.querySelector(`.card[data-i="${active}"]`)?.scrollIntoView({block: 'nearest', behavior: 'smooth'});
 }
+// ---------------- すべて記録したら次の動画へ（判定・正解の単語でそろった瞬間だけ。そろった動画を見直すときは進まない）
+let autoNextTimer = null;
+function autoNextOn() { const e = document.getElementById('autoNext'); return !e || e.checked; }
+function isComplete() {
+  const v = curVideo();
+  return !!v && !!v.word && order.length > 0 && order.every(x => results[x] && (results[x].error || results[x].judgment));
+}
+function maybeAutoNext(wasComplete) {
+  if (wasComplete || !autoNextOn() || !isComplete()) return;
+  const id = current;
+  flash('すべて記録しました → 次の動画へ');
+  clearTimeout(autoNextTimer);
+  autoNextTimer = setTimeout(() => { if (current === id) go(1); }, 1200);
+}
+
 async function judge(c, k, keepActive) {
   const r = results[c];
   if (!r || r.error) return;
+  const wasComplete = isComplete();
   const note = document.getElementById('note_' + c)?.value || '';
   const res = await (await fetch('/api/judge', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({video: current, condition: c, judgment: k, note, clips: r.clips.length})})).json();
@@ -406,8 +429,9 @@ async function judge(c, k, keepActive) {
   if (!keepActive) {
     const next = order.findIndex((x, i) => i > active && !(results[x] && results[x].judgment));
     if (next >= 0) setActive(next);
-    else if (order.every(x => results[x] && results[x].judgment)) flash('この動画はすべて判定しました（] で次の動画）');
+    else if (!autoNextOn() && order.every(x => results[x] && results[x].judgment)) flash('この動画はすべて判定しました（] で次の動画）');
   }
+  maybeAutoNext(wasComplete);
 }
 // 選んでいる条件の切った動画を順に再生
 function playClips() {
