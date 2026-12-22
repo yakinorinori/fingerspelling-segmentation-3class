@@ -214,19 +214,19 @@ def _batch(Xs, ys, idx, crop, rng):
     return torch.from_numpy(xb), torch.from_numpy(yb), torch.from_numpy(pad)
 
 
-def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=CROP, seed=0, log=None):
+def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=CROP, seed=0, log=None, n_classes=3):
     """
     学習 → (モデル, エポック数)。Xv/yv（検証の動画）があれば、検証の損失が一番小さかったエポックのモデルとその数を返す
     """
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     dev = device()
-    net = FrameTransformer(Xs[0].shape[1]).to(dev)
+    net = FrameTransformer(Xs[0].shape[1], n_classes=n_classes).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=epochs * math.ceil(len(Xs) / batch))
     y = np.concatenate(ys)
-    cnt = np.bincount(y[y >= 0], minlength=3).astype(float)
-    w = torch.tensor(cnt.sum() / (3 * np.maximum(cnt, 1)), dtype=torch.float32, device=dev)   # クラスの数の違いを補う
+    cnt = np.bincount(y[y >= 0], minlength=n_classes).astype(float)
+    w = torch.tensor(cnt.sum() / (n_classes * np.maximum(cnt, 1)), dtype=torch.float32, device=dev)   # クラスの数の違いを補う
     lossf = nn.CrossEntropyLoss(weight=w, ignore_index=-1)
     best, best_state, best_ep = None, None, epochs
     for ep in range(epochs):
@@ -236,7 +236,7 @@ def train_model(Xs, ys, Xv=None, yv=None, epochs=60, lr=3e-4, batch=16, crop=CRO
         for i in range(0, len(order), batch):
             xb, yb, pad = _batch(Xs, ys, order[i:i + batch], crop, rng)
             out = net(xb.to(dev), pad.to(dev))
-            loss = lossf(out.reshape(-1, 3), yb.to(dev).reshape(-1))
+            loss = lossf(out.reshape(-1, n_classes), yb.to(dev).reshape(-1))
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -275,7 +275,7 @@ def predict(net, X, win=CROP):
     with torch.no_grad():
         if T <= win:
             return torch.softmax(net(torch.from_numpy(X[None])), -1)[0].numpy()
-        out = np.zeros((T, 3), np.float64)
+        out = None
         wsum = np.zeros(T, np.float64)
         w = np.minimum(np.arange(1, win + 1), np.arange(win, 0, -1)).astype(np.float64)   # 三角形の重み
         starts = list(range(0, T - win + 1, win // 2))
@@ -283,6 +283,8 @@ def predict(net, X, win=CROP):
             starts.append(T - win)
         for a in starts:
             p = torch.softmax(net(torch.from_numpy(X[None, a:a + win])), -1)[0].numpy()
+            if out is None:
+                out = np.zeros((T, p.shape[1]), np.float64)
             out[a:a + win] += p * w[:, None]
             wsum[a:a + win] += w
         return (out / wsum[:, None]).astype(np.float32)

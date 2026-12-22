@@ -20,6 +20,9 @@
               動画ごとに3状態（指文字／両手の手話／片手の手話・休み）の隠れマルコフモデルを EM で当てはめる
               （状態ごとの平均・分散・移りやすさはその動画から求める）。指文字らしさが高く左手が下がって動かない状態を「指文字」とし、
               その部分ごとに 3クラス＋HSMM で1文字ずつに切る
+  s_fsmodel3class 指文字モデル→3クラスで切る
+              文章映像の指文字区間の正解と指文字の単語の動画で学習した「指文字／それ以外」のモデル（fs_model.py・train_fs.py）で
+              指文字の部分を見つけ、その中を 3クラス＋HSMM で切る（前後は他の条件と同じく1文字分ずつ広げる）
   （文章の指文字区間の正解ができたら、その正解で学習した「指文字／それ以外」のモデルで見つける条件を足す）
 
 使い方
@@ -46,6 +49,7 @@ CONDITIONS = {
     's_3class': '3クラスだけで切る',
     's_loc3class': '指文字らしさ（手の位置）→3クラスで切る',
     's_lh_loc3class': '左手＋指文字らしさ→3クラスで切る',
+    's_fsmodel3class': '指文字モデル→3クラスで切る',
 }
 OUT_DIR = config.RESULT_DIR / 'sentence'
 EPS = 1e-12
@@ -326,7 +330,14 @@ def run(video, cond, model=None, cfg=None, force=False):
     model = model or default_model()
     mp = seg_model.model_path(model)
     rp = result_path(cond, model, video)
-    if rp.exists() and not force and rp.stat().st_mtime > max(mp.stat().st_mtime, video.stat().st_mtime):
+    newest = max(mp.stat().st_mtime, video.stat().st_mtime)
+    if cond == 's_fsmodel3class':                                  # 指文字モデルを学習し直したら作り直す
+        import fs_model as FM
+        fm = FM.default_fs()
+        if fm is None:
+            raise RuntimeError('指文字／それ以外のモデルがありません（python train_fs.py で学習してください）')
+        newest = max(newest, FM.fs_model_path(fm).stat().st_mtime)
+    if rp.exists() and not force and rp.stat().st_mtime > newest:
         out = json.loads(rp.read_text(encoding='utf-8'))
         if out.get('version') == VERSION:
             return SG.add_recognition(out, video, cfg, rp)
@@ -342,6 +353,19 @@ def run(video, cond, model=None, cfg=None, force=False):
     if cond == 's_3class':
         segs = r['segments']
         regions = []
+    elif cond == 's_fsmodel3class':
+        import fs_model as FM
+        prob, is_fs, info = FM.detect(video, cfg=cfg)
+        pack = seg_model.load(model)
+        found = D.runs(is_fs) if len(is_fs) else []
+        margin = margin_of(pack, cfg)
+        regions = widen(found, margin, len(is_fs))
+        segs = []
+        for a, b in regions:
+            s_, _ = D.decode(probs[a:b], pack['durations'])
+            segs += [[a + x, a + y] for x, y in s_]
+        out.update({'regions_found': [[int(a), int(b)] for a, b in found], 'margin': margin,
+                    'fs_prob': np.round(prob, 3).tolist(), 'hmm': info})
     else:
         gmm, gmm_from = location_gmm(model)
         raw = LM.load(video, cfg)

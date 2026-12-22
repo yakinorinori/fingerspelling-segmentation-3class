@@ -706,9 +706,55 @@ def group_C3top(raw, cfg, ctx):
     return np.concatenate(cols, 1), names
 
 
+# ================================================================ L 左手（文章の中で 指文字／それ以外 を見分けるため）
+def group_L(raw, cfg, ctx):
+    """
+    Pose の左手の手がかり（肩幅単位、両肩の中点から）6
+      left_h 左手首の高さ（上が正）・left_x 左手首の横の位置（体の外側が正）・left_speed log(1+速さ÷動画の中の中央値)・
+      hands_dist 両手首の距離・hands_sync 両手が同じ向きか左右対称に一緒に動く度合い（止まっていれば 0）・left_seen 左手首が見えるか
+    両手を使う手話では左手が上がって動き、指文字では右手だけが動く
+    """
+    flip = bool(cfg.get('flip'))
+    (lsh, lwr), (rsh, rwr) = ((12, 16), (11, 15)) if flip else ((11, 15), (12, 16))
+    w, h = raw['width'], raw['height']
+    pose = np.asarray(raw['pose'], np.float64)
+    T = len(pose)
+    names = ['left_h', 'left_x', 'left_speed', 'hands_dist', 'hands_sync', 'left_seen']
+    if T == 0:
+        return np.zeros((0, len(names)), np.float32), names
+    P = pose[:, :, :2] * [w, h]
+    seen = (pose[:, [lsh, rsh, lwr], 2] >= LM_VIS).all(1)
+    ok = seen & (pose[:, rwr, 2] >= LM_VIS)
+    sw = np.linalg.norm(P[:, lsh] - P[:, rsh], axis=1)
+    sw = np.where(seen & (sw > 0), sw, np.nan)
+    mid = (P[:, lsh] + P[:, rsh]) / 2
+    L = (P[:, lwr] - mid) / sw[:, None]
+    R = (P[:, rwr] - mid) / sw[:, None]
+    R[~ok] = np.nan
+    side = np.sign(P[:, lsh, 0] - P[:, rsh, 0])                  # 画像の上で、左肩が右肩のどちら側か（外側を正にそろえる）
+    vl = np.full(L.shape, np.nan)
+    vr = np.full(R.shape, np.nan)
+    if T > 2:
+        vl[1:-1] = (L[2:] - L[:-2]) / 2
+        vr[1:-1] = (R[2:] - R[:-2]) / 2
+    sl, sr = np.linalg.norm(vl, axis=1), np.linalg.norm(vr, axis=1)
+
+    def rel(x):                                                   # ÷ 動いているフレームの速さの中央値
+        pos = x[np.isfinite(x) & (x > 0)]
+        m = np.median(pos) if len(pos) else np.nan
+        return x / m if np.isfinite(m) and m > 0 else np.zeros_like(x)
+
+    rl, rr = rel(sl), rel(sr)
+    wl, wr = rl / (1 + rl), rr / (1 + rr)
+    ul, ur = vl / (sl[:, None] + 1e-12), vr / (sr[:, None] + 1e-12)
+    sync = np.sqrt(wl * wr) * np.maximum((ul * ur).sum(1), (ul * (ur * [-1, 1])).sum(1))
+    X = np.stack([-L[:, 1], L[:, 0] * side, np.log1p(rl), np.linalg.norm(L - R, axis=1), sync, seen.astype(float)], 1)
+    return X.astype(np.float32), names
+
+
 # ================================================================ 一覧
 GROUPS = {'A': group_A, 'B1': group_B1, 'B2': group_B2, 'B3': group_B3, 'B4': group_B4, 'B6': group_B6, 'B7': group_B7,
-          'B8': group_B8, 'B9': group_B9, 'B10': group_B10, 'B11': group_B11, 'B12': group_B12,
+          'B8': group_B8, 'B9': group_B9, 'B10': group_B10, 'B11': group_B11, 'B12': group_B12, 'L': group_L,
           'C1': group_C1, 'C2t': group_C2t, 'C2c': group_C2c, 'C3': group_C3, 'C3top': group_C3top}
 # B5（位置のガウス分布）は学習データで作るので seg_data.Featurizer が足す（B4 が必要）
 MODEL_FILES = {'B9': ['char_window'], 'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
