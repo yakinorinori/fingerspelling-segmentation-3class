@@ -62,6 +62,9 @@ def defaults():
         'annotation_csv': str(_find(['Fingerspelling-word-division/skeleton/annotation_output/training_data.csv',
                                      'fingerspelling-word-division/skeleton/annotation_output/training_data.csv'], is_dir=False) or ''),
         'eval_dirs': [],
+        # 文章の 指文字／それ以外 のモデル（train_fs.py）に足す、単体指文字の学習の動画（正解なし。3クラスのモデルで仮の正解を作る）
+        'fs_extra_dirs': [str(p) for p in (_find([r]) for r in ('Video/transformer訓練/静止指文字', 'Video/transformer訓練/動作指文字',
+                                                                 'Video/transformer訓練/ub-moji_trimmed', 'Video/ub-moji_trimmed')) if p],
         'handshape_dir': str(hs or ''),
         'handshape_model': str(hs / 'skeleton_models' / 'best_skeleton_7class_svm_model.pkl') if hs else '',
         'handshape_scaler': str(hs / 'skeleton_models' / 'skeleton_svm_scaler.pkl') if hs else '',

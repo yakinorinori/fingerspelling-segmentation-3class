@@ -202,27 +202,57 @@ def word_items(cfg):
     return out
 
 
-def extra_items(cfg, seg_cond, log=print):
-    """fs_extra_dirs の動画（単体文字など。正解なし）→ 3クラスのモデルで文字と出た最初から最後まで＝指文字（仮の正解）"""
+def unlabeled_word_videos(cfg):
+    """指文字の単語のフォルダ（video_dirs）にあるが、3クラスの正解が付いていない動画"""
+    labels = load_labels(cfg['annotation_csv'])
+    vids = LM.index_videos(cfg['video_dirs'])
+    used = {str(LM.find_video(vids, n)) for n in labels}
+    out, seen = [], set()
+    for d in cfg['video_dirs']:
+        root = Path(d).expanduser()
+        if root.is_dir():
+            for p in sorted(root.rglob('*')):
+                if p.suffix.lower() in config.VIDEO_EXTS and not p.name.startswith('.') and str(p) not in used and str(p) not in seen:
+                    seen.add(str(p))
+                    out.append(p)
+    return out
+
+
+def extra_videos(cfg):
+    """仮の正解で使う動画：単体指文字の学習の動画（fs_extra_dirs）＋ 正解の付いていない指文字の単語の動画"""
     out = []
     for d in cfg.get('fs_extra_dirs') or []:
         root = Path(d).expanduser()
-        if not root.is_dir():
-            log(f'  ✗ fs_extra_dirs が見つかりません: {root}')
+        if root.is_dir():
+            out += [(p, 'single') for p in sorted(root.rglob('*')) if p.suffix.lower() in config.VIDEO_EXTS and not p.name.startswith('.')]
+    if cfg.get('fs_word_pseudo', True):
+        out += [(p, 'word_pseudo') for p in unlabeled_word_videos(cfg)]
+    return out
+
+
+def extra_items(cfg, seg_cond, log=print):
+    """
+    正解の無い動画（単体指文字の学習の動画・正解の付いていない指文字の単語の動画）→
+    3クラスのモデルで文字と出た最初から最後まで＝指文字、前後＝それ以外（仮の正解）
+    """
+    out = []
+    for d in cfg.get('fs_extra_dirs') or []:
+        if not Path(d).expanduser().is_dir():
+            log(f'  ✗ fs_extra_dirs が見つかりません: {d}')
+    vids = extra_videos(cfg)
+    for i, (p, kind) in enumerate(vids):
+        if (i + 1) % 100 == 0:
+            log(f'  仮の正解 {i + 1}/{len(vids)}')
+        try:
+            r = seg_model.segment_video(p, seg_cond, cfg)
+        except Exception as e:
+            log(f'  ✗ {p.name}: {e}')
             continue
-        for p in sorted(root.rglob('*')):
-            if p.suffix.lower() not in config.VIDEO_EXTS or p.name.startswith('.'):
-                continue
-            try:
-                r = seg_model.segment_video(p, seg_cond, cfg)
-            except Exception as e:
-                log(f'  ✗ {p.name}: {e}')
-                continue
-            if not r['segments']:
-                continue
-            y = np.zeros(r['frames'], np.int64)
-            y[r['segments'][0][0]:r['segments'][-1][1]] = 1
-            out.append({'name': str(p), 'path': p, 'y': y, 'kind': 'extra'})
+        if not r['segments']:
+            continue
+        y = np.zeros(r['frames'], np.int64)
+        y[r['segments'][0][0]:r['segments'][-1][1]] = 1
+        out.append({'name': str(p), 'path': p, 'y': y, 'kind': 'extra', 'source': kind})
     return out
 
 

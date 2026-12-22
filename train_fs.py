@@ -83,9 +83,9 @@ def show(cfg, include_auto=True):
     from collections import Counter
     from pathlib import Path
     ok = lambda p: '✓' if p and Path(p).expanduser().exists() else '✗ 見つかりません'
-    print('■ 文章映像（指文字の区間の正解）')
+    print('■ 文章映像（付けた指文字の区間＝指文字、それ以外はすべて「それ以外」）')
     ap = F.sentence_annotation_path(cfg)
-    print(f'  正解のファイル: {ap or "（見つかりません：config.json の sentence_annotation）"}')
+    print(f'  区間のファイル: {ap or "（見つかりません：config.json の sentence_annotation）"}')
     if ap:
         st = ap.parent / 'sentence_settings.json'
         dirs = json.loads(st.read_text(encoding='utf-8')).get('dirs', []) if st.exists() else []
@@ -104,8 +104,11 @@ def show(cfg, include_auto=True):
     for d in cfg.get('video_dirs') or []:
         print(f'  動画のフォルダ: {d}  {ok(d)}')
     if cfg.get('annotation_csv') and Path(cfg['annotation_csv']).expanduser().exists():
-        print(f'  学習に使う {len(F.word_items(cfg))} 本')
-    print('■ 単体文字など（正解なし。3クラスのモデルで仮の正解を作る。config.json の fs_extra_dirs）')
+        un = F.unlabeled_word_videos(cfg)
+        print(f'  3クラスの正解がある {len(F.word_items(cfg))} 本を使う')
+        print(f'  正解が無い {len(un)} 本' + ('も、3クラスのモデルで仮の正解を作って使う（fs_word_pseudo）' if cfg.get('fs_word_pseudo', True) and un else
+                                          '' if not un else 'は使わない（fs_word_pseudo: false）'))
+    print('■ 単体指文字の学習の動画（正解なし。3クラスのモデルで仮の正解を作る。config.json の fs_extra_dirs）')
     extra = cfg.get('fs_extra_dirs') or []
     if not extra:
         print('  （未設定）')
@@ -138,7 +141,8 @@ def main():
     sent = F.sentence_items(cfg, include_auto=not args.no_auto)
     words = F.word_items(cfg)
     extra = F.extra_items(cfg, seg_cond)
-    print(f'文章映像 {len(sent)} 本（うち自動で指文字なし {sum(1 for s in sent if s["auto"])} 本）/ 指文字の単語 {len(words)} 本 / 単体文字など {len(extra)} 本')
+    print(f'文章映像 {len(sent)} 本（うち自動で指文字なし {sum(1 for s in sent if s["auto"])} 本）/ 指文字の単語 {len(words)} 本'
+          f' / 仮の正解：単体指文字 {sum(1 for e in extra if e["source"] == "single")} 本・正解の無い単語 {sum(1 for e in extra if e["source"] == "word_pseudo")} 本')
     if not sent:
         raise SystemExit('文章のアノテーションが見つかりません（config.json の sentence_annotation か、隣の Fingerspelling-word-division）')
 
