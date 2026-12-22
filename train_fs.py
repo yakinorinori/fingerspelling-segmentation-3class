@@ -78,6 +78,45 @@ def baseline(item, cfg, seg_cond):
     return is_fs[:len(item['y'])]
 
 
+def show(cfg, include_auto=True):
+    """学習に使う動画のフォルダ・正解のファイルと、見つかった本数"""
+    from collections import Counter
+    from pathlib import Path
+    ok = lambda p: '✓' if p and Path(p).expanduser().exists() else '✗ 見つかりません'
+    print('■ 文章映像（指文字の区間の正解）')
+    ap = F.sentence_annotation_path(cfg)
+    print(f'  正解のファイル: {ap or "（見つかりません：config.json の sentence_annotation）"}')
+    if ap:
+        st = ap.parent / 'sentence_settings.json'
+        dirs = json.loads(st.read_text(encoding='utf-8')).get('dirs', []) if st.exists() else []
+        for d in dirs:
+            print(f'  映像のフォルダ: {d["path"]}  {ok(d["path"])}（呼び名 {d["name"]}）')
+        data = json.loads(ap.read_text(encoding='utf-8'))
+        items = F.sentence_items(cfg, include_auto)
+        done = [v for v, d in data.items() if d.get('done')]
+        print(f'  完了 {len(done)} 本 → 学習に使う {len(items)} 本'
+              f'（自分で付けた {sum(1 for i in items if not i["auto"])} 本・自動で指文字なし {sum(1 for i in items if i["auto"])} 本）'
+              + (f'　映像が見つからない {len(done) - len(items)} 本' if len(done) > len(items) and include_auto else ''))
+        for name, n in Counter(i['name'].partition('/')[0] for i in items).items():
+            print(f'    {name}: {n} 本')
+    print('■ 指文字の単語の動画（3クラスの正解）')
+    print(f'  正解のファイル: {cfg.get("annotation_csv")}  {ok(cfg.get("annotation_csv"))}')
+    for d in cfg.get('video_dirs') or []:
+        print(f'  動画のフォルダ: {d}  {ok(d)}')
+    if cfg.get('annotation_csv') and Path(cfg['annotation_csv']).expanduser().exists():
+        print(f'  学習に使う {len(F.word_items(cfg))} 本')
+    print('■ 単体文字など（正解なし。3クラスのモデルで仮の正解を作る。config.json の fs_extra_dirs）')
+    extra = cfg.get('fs_extra_dirs') or []
+    if not extra:
+        print('  （未設定）')
+    for d in extra:
+        n = sum(1 for p in Path(d).expanduser().rglob('*') if p.suffix.lower() in config.VIDEO_EXTS) if Path(d).expanduser().is_dir() else 0
+        print(f'  動画のフォルダ: {d}  {ok(d)}  {n} 本')
+    print('■ 学習に使わないフォルダ（評価用）')
+    for d in cfg.get('eval_dirs') or []:
+        print(f'  {d.get("path") if isinstance(d, dict) else d}')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--conditions', default=','.join(F.FS_CONDITIONS))
@@ -86,8 +125,12 @@ def main():
     ap.add_argument('--no-auto', action='store_true', help='自動で「指文字なし」にした映像を学習に使わない')
     ap.add_argument('--no-final', action='store_true', help='すべての文章映像で学習し直して保存するのをやめる')
     ap.add_argument('--config', default=None)
+    ap.add_argument('--show', action='store_true', help='学習に使うフォルダ・ファイルと本数を出すだけ（学習しない）')
     args = ap.parse_args()
     cfg = config.load(args.config)
+    if args.show:
+        show(cfg, not args.no_auto)
+        return
     seg_cond = F.seg_model_for_p(cfg)
     conds = [c.strip() for c in args.conditions.split(',') if c.strip()]
     print(f'3クラスのモデル（P と仮の正解に使う）: {seg_cond}')
