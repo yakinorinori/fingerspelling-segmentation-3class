@@ -63,6 +63,8 @@ def defaults():
                                      'fingerspelling-word-division/skeleton/annotation_output/training_data.csv'], is_dir=False) or ''),
         'eval_dirs': [],
         # 文章の 指文字／それ以外 のモデル（train_fs.py）に足す、単体指文字の学習の動画（正解なし。3クラスのモデルで仮の正解を作る）
+        # 正解（3クラス）の付いていない指文字の単語の動画のフォルダ（同じく仮の正解で使う。高速＝速く表した単語）
+        'fs_word_dirs': [str(p) for p in (_find([r]) for r in ('Video/単語分割/高速',)) if p],
         'fs_extra_dirs': [str(p) for p in (_find([r]) for r in ('Video/transformer訓練/静止指文字', 'Video/transformer訓練/動作指文字',
                                                                  'Video/transformer訓練/ub-moji_trimmed', 'Video/ub-moji_trimmed')) if p],
         'handshape_dir': str(hs or ''),
