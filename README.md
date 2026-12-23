@@ -199,7 +199,8 @@ Transformer を学習し、2状態のHMM（状態の移りやすさは正解か�
 | f2_BMLP | f1 ＋ 1文字ずつに切る3クラスのモデルの確信度（P：遷移・静止・動作・文字の確率、±1文字分の窓の中の平均・ばらつき・文字の始まりの数、その文字の長さ÷文字区間の長さの中央値） |
 
 ```bash
-python train_fs.py                       # f1・f2 を交差検証（文章映像を5組に分ける）で比べ、最後に全部で学習して models/fs/ に保存
+python train_fs.py                       # f1・f2 をすべてのデータで学習して models/fs/ に保存（スコアは学習データでの確認用。検証は 実験001 を /sentence で見る）
+python train_fs.py --folds 5             # 交差検証（文章映像を5組に分ける）も行う
 python train_fs.py --conditions f2_BMLP --epochs 20
 python train_fs.py --show               # 学習に使うフォルダ・正解のファイルと本数を出すだけ
 ```

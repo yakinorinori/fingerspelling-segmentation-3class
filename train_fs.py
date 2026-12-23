@@ -2,7 +2,9 @@
 """
 文章の中の「指文字／それ以外」を見分けるモデル（fs_model.py）を学習する
 
-評価：文章映像は数が少ないので、文章映像を --folds 個の組に分け、1組ずつ「その組を学習に使わないモデル」で
+既定（--folds 0）：すべてを学習に使う。検証は 手話指文字動画実験001 を実験記録アプリの /sentence で動画を見て行う。
+  出すスコアは学習に使った動画でのもので、学習が進んでいるかの確認（実験の結果ではない）。
+交差検証（--folds 5 など）：文章映像を --folds 個の組に分け、1組ずつ「その組を学習に使わないモデル」で
       見分けて比べる（交差検証。指文字の単語の動画・単体文字などはどの組でも学習に使う）。
       評価に使うのは自分で付けた文章映像だけ（自動で「指文字なし」にした映像は学習には使うが評価には使わない）。
       比べるもの：学習したモデル（条件ごと）と、学習なしの「左手＋指文字らしさ」（sentence.py の3状態HMM）
@@ -134,7 +136,7 @@ def show(cfg, include_auto=True):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--conditions', default=','.join(F.FS_CONDITIONS))
-    ap.add_argument('--folds', type=int, default=5)
+    ap.add_argument('--folds', type=int, default=0, help='0（既定）＝交差検証をしないで全部学習に使う。2以上で交差検証')
     ap.add_argument('--epochs', type=int, default=20)
     ap.add_argument('--no-auto', action='store_true', help='自動で「指文字なし」にした映像を学習に使わない')
     ap.add_argument('--no-final', action='store_true', help='すべての文章映像で学習し直して保存するのをやめる')
@@ -179,7 +181,7 @@ def main():
         E_ = F.attach_feats([dict(e) for e in extra], cfg, groups, seg_cond)
         name_to_fold = {sent[i]['name']: f for i, f in fold_of.items()}
         rows = []
-        for f in range(args.folds):
+        for f in range(args.folds if args.folds >= 2 else 0):
             test = [s for s in S_ if name_to_fold.get(s['name']) == f and not s['auto']]
             if not test:
                 continue
@@ -209,30 +211,52 @@ def main():
                                           **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in b.items()}})
                     except Exception as e:
                         print(f'    学習なしの比較に失敗: {s["name"]}: {e}')
-        t = total(rows)
-        summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], **t})
-        print(f'  → 交差検証  F1 {t["frame_f1"]}（適合率 {t["frame_p"]}・再現率 {t["frame_r"]}）'
-              f'  区間の再現率 {t["word_recall"]}  区間の適合率 {t["region_precision"]}')
+        t = total(rows) if rows else {}
+        if rows:
+            summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], 'data': '交差検証', **t})
+            print(f'  → 交差検証  F1 {t["frame_f1"]}（適合率 {t["frame_p"]}・再現率 {t["frame_r"]}）'
+                  f'  区間の再現率 {t["word_recall"]}  区間の適合率 {t["region_precision"]}')
         if not args.no_final:
             items = S_ + W_ + E_
             reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(S_))))
             feat = F.FSFeaturizer(groups).fit(items)
             Xs = [feat.transform(it) for it in items] + [feat.transform(s) for s in S_] * (reps - 1)
             ys = [it['y'] for it in items] + [s['y'] for s in S_] * (reps - 1)
-            print('  すべての文章映像で学習し直しています')
+            print(f'  学習 文章 {len(S_)}×{reps} ＋ 単語など {len(W_ + E_)}（すべて学習に使う。検証は 手話指文字動画実験001 を動画で見て行う）')
             net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
-            p = F.save(cond, net, feat, F.hmm_params(items), cfg, seg_cond,
+            params = F.hmm_params(items)
+            # 学習が進んでいるかの確認：学習に使った動画でのスコア（実験の結果ではない）
+            for label, its in (('学習データ：自分で区間を付けた文章映像', [x for x in S_ if not x['auto']]),
+                               ('学習データ：自動で指文字なしの文章映像', [x for x in S_ if x['auto']]),
+                               ('学習データ：指文字の単語（3クラスの正解）', W_)):
+                if not its:
+                    continue
+                rs = []
+                for it in its:
+                    sc = scores(it['y'], F.decode(predict(net, feat.transform(it)), params))
+                    rs.append(sc)
+                    if it['kind'] == 'sentence':
+                        per_video.append({'condition': cond, 'video': it['name'], 'data': label,
+                                          **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in sc.items()}})
+                tt = total(rs)
+                fs_frames = sum(r['n_pred'] for r in rs)
+                summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], 'data': label, **tt,
+                                'pred_fs_frames': fs_frames})
+                print(f'  {label} {len(its)} 本：F1 {tt["frame_f1"]}（適合率 {tt["frame_p"]}・再現率 {tt["frame_r"]}）'
+                      f'  区間の再現率 {tt["word_recall"]}  区間の適合率 {tt["region_precision"]}  指文字と判定したフレーム {fs_frames}')
+            p = F.save(cond, net, feat, params, cfg, seg_cond,
                        {'sentences': len(S_), 'words': len(W_), 'extra': len(E_), 'epochs': args.epochs, 'cv': t})
             print(f'  保存: {p}')
     if base_rows:
         t = total(base_rows)
-        summary.append({'condition': 'baseline_lh', 'title': '学習なし：左手＋指文字らしさ（3状態HMM）', **t})
+        summary.append({'condition': 'baseline_lh', 'title': '学習なし：左手＋指文字らしさ（3状態HMM）', 'data': '交差検証', **t})
         print(f'\n■ 学習なし（左手＋指文字らしさ）  F1 {t["frame_f1"]}  区間の再現率 {t["word_recall"]}  区間の適合率 {t["region_precision"]}')
     pd.DataFrame(summary).to_csv(out_dir / 'summary.csv', index=False, encoding='utf-8-sig')
     pd.DataFrame(per_video).to_csv(out_dir / 'per_video.csv', index=False, encoding='utf-8-sig')
     (out_dir / 'settings.json').write_text(json.dumps({**vars(args), 'seg_cond': seg_cond}, ensure_ascii=False, indent=2))
     print(f'\n結果: {out_dir}')
-    print(pd.DataFrame(summary)[['condition', 'frame_p', 'frame_r', 'frame_f1', 'word_recall', 'region_precision', 'videos']].to_string(index=False))
+    if summary:
+        print(pd.DataFrame(summary)[['condition', 'data', 'frame_p', 'frame_r', 'frame_f1', 'word_recall', 'region_precision', 'videos']].to_string(index=False))
 
 
 if __name__ == '__main__':
