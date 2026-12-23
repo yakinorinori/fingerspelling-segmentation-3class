@@ -106,6 +106,13 @@ def show(cfg, include_auto=True):
               + (f'　映像が見つからない {len(done) - len(items)} 本' if len(done) > len(items) and include_auto else ''))
         for name, n in Counter(i['name'].partition('/')[0] for i in items).items():
             print(f'    {name}: {n} 本')
+        al = F.all_sentence_items(cfg, include_auto)
+        ev = [i for i in al if F.in_eval_dirs(i['path'], cfg)]
+        if ev:
+            print(f'  検証用のフォルダの映像 {len(ev)} 本：学習に回す {sum(1 for i in ev if i["split"] == "train")} 本・'
+                  f'検証に残す {sum(1 for i in ev if i["split"] == "eval")} 本（fs_eval_train_ratio {cfg.get("fs_eval_train_ratio", 0.3)}）')
+        for d in cfg.get('fs_eval_sentence_dirs') or []:
+            print(f'  検証用のフォルダ: {d}  {ok(d)}')
     print('■ 指文字の単語の動画（3クラスの正解）')
     print(f'  正解のファイル: {cfg.get("annotation_csv")}  {ok(cfg.get("annotation_csv"))}')
     for d in cfg.get('video_dirs') or []:
@@ -259,7 +266,8 @@ def main():
                 print(f'  {label} {len(its)} 本：F1 {tt["frame_f1"]}（適合率 {tt["frame_p"]}・再現率 {tt["frame_r"]}）'
                       f'  区間の再現率 {tt["word_recall"]}  区間の適合率 {tt["region_precision"]}  指文字と判定したフレーム {fs_frames}')
             p = F.save(cond, net, feat, params, cfg, seg_cond,
-                       {'sentences': len(S_), 'words': len(W_), 'extra': len(E_), 'epochs': args.epochs, 'cv': t})
+                       {'sentences': len(S_), 'words': len(W_), 'extra': len(E_), 'epochs': args.epochs, 'cv': t},
+                       train_videos=[x['path'] for x in S_])
             print(f'  保存: {p}')
     if base_rows:
         t = total(base_rows)

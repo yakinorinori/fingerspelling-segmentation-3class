@@ -3,6 +3,8 @@
 手話の文章の中で「指文字／それ以外」をフレームごとに見分けるモデル（学習は train_fs.py、使うのは sentence.py）
 
 学習データ（フレームごとに 1＝指文字 / 0＝それ以外 / -1＝使わない）
+  検証用       fs_eval_sentence_dirs（既定は 手話指文字動画実験001）の映像は、fs_eval_train_ratio（既定 0.3）の割合だけ学習に回し、
+               残りは学習に使わず検証に残す（どれを学習に回したかは models/fs/<条件>.json。実験記録アプリが自動の検証から外す）
   文章映像     Fingerspelling-word-division の文章のアノテーション（annotation_output/sentence_fs.json）。
                「完了」の映像だけ。区間の中＝指文字、外＝それ以外。音声に名前が無く自動で「指文字なし」にした映像も使う（--no-auto で外す）
   指文字の単語 3クラスのアノテーション（training_data.csv）。最初の文字の始まりから最後の文字の終わりまで＝指文字、その前後＝それ以外
@@ -187,7 +189,35 @@ def sentence_dirs(ap):
     return {}
 
 
+def in_eval_dirs(path, cfg):
+    p = Path(path).expanduser().resolve()
+    return any(Path(d).expanduser().resolve() in p.parents for d in cfg.get('fs_eval_sentence_dirs') or [])
+
+
+def eval_split(path, cfg):
+    """
+    検証用のフォルダ（fs_eval_sentence_dirs）の映像を 学習に回す／検証に残す に分ける。
+    映像の名前から決まる数で fs_eval_train_ratio の割合だけ学習に回す（毎回同じ分け方になる）
+    """
+    h = int(hashlib.md5(Path(path).name.encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+    return 'train' if h < float(cfg.get('fs_eval_train_ratio', 0.3)) else 'eval'
+
+
+def all_sentence_items(cfg, include_auto=True):
+    """文章のアノテーション → [{name, path, y, kind='sentence', auto, split（train / eval）}]（完了の映像だけ）"""
+    out = []
+    for it in _sentence_items(cfg, include_auto):
+        it['split'] = eval_split(it['path'], cfg) if in_eval_dirs(it['path'], cfg) else 'train'
+        out.append(it)
+    return out
+
+
 def sentence_items(cfg, include_auto=True):
+    """学習に使う文章映像（検証用のフォルダの映像は、学習に回す分だけ）"""
+    return [it for it in all_sentence_items(cfg, include_auto) if it['split'] == 'train']
+
+
+def _sentence_items(cfg, include_auto=True):
     """文章のアノテーション → [{name, path, y, kind='sentence', auto}]（完了の映像だけ）"""
     ap = sentence_annotation_path(cfg)
     if ap is None:
@@ -363,9 +393,12 @@ def decode(prob, params):
 
 
 # ---------------------------------------------------------------- 保存・読み込み・使う
-def save(cond, net, feat, params, cfg, seg_cond, info):
+def save(cond, net, feat, params, cfg, seg_cond, info, train_videos=()):
+    """モデルと、学習に使った文章映像の一覧（<条件>.json。実験記録アプリが検証から外すのに使う）"""
     p = fs_model_path(cond)
     p.parent.mkdir(parents=True, exist_ok=True)
+    p.with_suffix('.json').write_text(json.dumps({'condition': cond, 'train_videos': [str(Path(v).resolve()) for v in train_videos],
+                                                  'info': info}, ensure_ascii=False, indent=1), encoding='utf-8')
     torch.save({'condition': cond, 'in_dim': len(feat.names), 'state_dict': net.state_dict(), 'featurizer': feat.state(),
                 'hmm': params, 'seg_cond': seg_cond, 'cfg': {k: cfg.get(k) for k in seg_model.CUE_KEYS}, 'info': info}, p)
     return p

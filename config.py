@@ -65,6 +65,9 @@ def defaults():
         # 文章の 指文字／それ以外 のモデル（train_fs.py）に足す、単体指文字の学習の動画（正解なし。3クラスのモデルで仮の正解を作る）
         # 正解（3クラス）の付いていない指文字の単語の動画のフォルダ（同じく仮の正解で使う。高速＝速く表した単語）
         'fs_word_dirs': [str(p) for p in (_find([r]) for r in ('Video/単語分割/高速',)) if p],
+        # 検証に使う文章映像のフォルダ（アノテーションした映像のうち fs_eval_train_ratio の割合だけ学習に回し、残りで検証する）
+        'fs_eval_sentence_dirs': [str(p) for p in (_find([r]) for r in ('Video/単語分割/手話指文字動画実験001',)) if p],
+        'fs_eval_train_ratio': 0.3,
         'fs_extra_dirs': [str(p) for p in (_find([r]) for r in ('Video/transformer訓練/静止指文字', 'Video/transformer訓練/動作指文字',
                                                                  'Video/transformer訓練/ub-moji_trimmed', 'Video/ub-moji_trimmed')) if p],
         'handshape_dir': str(hs or ''),

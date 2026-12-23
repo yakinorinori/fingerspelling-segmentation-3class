@@ -186,6 +186,7 @@ Transformer を学習し、2状態のHMM（状態の移りやすさは正解か�
 （指文字モデル→3クラスで切る）が使う。
 
 学習データ
+- 検証用：`fs_eval_sentence_dirs`（既定は 手話指文字動画実験001）の映像にも区間を付けると、`fs_eval_train_ratio`（既定 0.3）の割合だけ学習に回し、残りを検証に残す。学習に回した映像は `models/fs/<条件>.json` に書き、実験記録アプリの自動の検証から外す
 - 文章映像：`annotation_output/sentence_fs.json` の完了した映像（区間の中＝指文字、外＝それ以外。音声に名前が無く自動で指文字なしにした映像も使う。`--no-auto` で外す）
 - 指文字の単語の動画：3クラスの正解の、最初の文字の始まり〜最後の文字の終わり＝指文字、前後＝それ以外
 - 単体指文字の学習の動画：config.json の `fs_extra_dirs`（既定は Video/transformer訓練/静止指文字・動作指文字・ub-moji_trimmed）
