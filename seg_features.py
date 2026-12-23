@@ -846,15 +846,92 @@ def group_HH(raw, cfg, ctx):
                                   'hh_move_same', 'hh_move_mirror', 'hh_both_seen', 'hh_left_seen']
 
 
+# ================================================================ HD 頭の向き（Pose）・MO 口の動き（Face Mesh）
+def group_HD(raw, cfg, ctx):
+    """
+    頭の向きと動き（Pose の鼻・目・耳・肩。耳の間の距離で割る）6
+      head_yaw 左右の向き（鼻が耳の中点からどれだけ横にずれたか）・head_pitch 上下（鼻と目の高さの差）・head_roll 傾き（目を結ぶ線の角度）・
+      head_speed 頭の動きの速さ（÷動画の中の中央値の log）・head_to_shoulder 肩の中点から鼻までの高さ（うなずき・前に出る）・head_seen
+    """
+    w, h = raw['width'], raw['height']
+    pose = np.asarray(raw['pose'], np.float64)
+    T = len(pose)
+    names = ['head_yaw', 'head_pitch', 'head_roll', 'head_speed', 'head_to_shoulder', 'head_seen']
+    if T == 0:
+        return np.zeros((0, 6), np.float32), names
+    P = pose[:, :, :2] * [w, h]
+    seen = (pose[:, [0, 2, 5, 7, 8, 11, 12], 2] >= LM_VIS).all(1)
+    ear = (P[:, 7] + P[:, 8]) / 2
+    eye = (P[:, 2] + P[:, 5]) / 2
+    ed = np.linalg.norm(P[:, 7] - P[:, 8], axis=1)
+    ed = np.where(seen & (ed > 0), ed, np.nan)
+    yaw = (P[:, 0, 0] - ear[:, 0]) / ed
+    pitch = (P[:, 0, 1] - eye[:, 1]) / ed
+    roll = np.arctan2(P[:, 5, 1] - P[:, 2, 1], P[:, 5, 0] - P[:, 2, 0])
+    roll = np.where(np.abs(roll) > np.pi / 2, roll - np.sign(roll) * np.pi, roll)
+    nose = P[:, 0] / ed[:, None]
+    v = np.full(T, np.nan)
+    if T > 2:
+        v[1:-1] = np.linalg.norm(nose[2:] - nose[:-2], axis=1) / 2
+    pos = v[np.isfinite(v) & (v > 0)]
+    m = np.median(pos) if len(pos) else np.nan
+    speed = np.log1p(v / m) if np.isfinite(m) and m > 0 else np.zeros(T)
+    sh = (P[:, 11] + P[:, 12]) / 2
+    to_sh = (sh[:, 1] - P[:, 0, 1]) / ed
+    X = np.stack([yaw, pitch, roll, speed, to_sh, seen.astype(float)], 1)
+    X[~seen, :5] = np.nan
+    return X.astype(np.float32), names
+
+
+def group_MO(raw, cfg, ctx):
+    """
+    口の動き（Face Mesh。顔の高さ・幅で割る）6
+      mouth_open 内側の唇の上下の間 ÷ 顔の高さ・mouth_width 口の幅 ÷ 顔の幅・mouth_open_v 開き方の変わる速さ・
+      mouth_open_std 窓（文字区間の長さの中央値の2倍）の中の開き方のばらつき（話している・口型を作っている）・
+      mouth_cycles 窓の中で開いたり閉じたりした回数（開き方が窓の中の平均をまたいだ回数）・face_seen
+    指文字の単語を口で言いながら表すことが多いので、口が動いているかを見る
+    """
+    T = len(raw['lm'])
+    names = ['mouth_open', 'mouth_width', 'mouth_open_v', 'mouth_open_std', 'mouth_cycles', 'face_seen']
+    F = np.asarray(raw.get('face', np.full((T, 15, 3), np.nan)), np.float64)[:, :, :2] * [raw['width'], raw['height']]
+    seen = np.isfinite(F).all((1, 2))
+    fh = np.linalg.norm(F[:, 8] - F[:, 9], axis=1)
+    fw = np.linalg.norm(F[:, 10] - F[:, 11], axis=1)
+    op = np.linalg.norm(F[:, 0] - F[:, 1], axis=1) / np.where(fh > 0, fh, np.nan)
+    wd = np.linalg.norm(F[:, 2] - F[:, 3], axis=1) / np.where(fw > 0, fw, np.nan)
+    ov = np.full(T, np.nan)
+    if T > 2:
+        ov[1:-1] = np.abs(op[2:] - op[:-2]) / 2
+    win = char_window(cfg)
+    hw = max(1, win)
+    c1 = np.r_[0, np.cumsum(np.nan_to_num(op))]
+    c2 = np.r_[0, np.cumsum(np.nan_to_num(op) ** 2)]
+    cn = np.r_[0, np.cumsum(np.isfinite(op))]
+    a = np.clip(np.arange(T) - hw, 0, T)
+    b = np.clip(np.arange(T) + hw + 1, 0, T)
+    n = np.maximum(cn[b] - cn[a], 1)
+    mean = (c1[b] - c1[a]) / n
+    std = np.sqrt(np.maximum((c2[b] - c2[a]) / n - mean ** 2, 0))
+    above = np.where(np.isfinite(op), op > mean, False)
+    cross = np.r_[0, (above[1:] != above[:-1]).astype(float)]
+    cc = np.r_[0, np.cumsum(cross)]
+    cycles = (cc[b] - cc[a]) / 2
+    X = np.stack([op, wd, ov, std, cycles, seen.astype(float)], 1)
+    X[~seen, :5] = np.nan
+    return X.astype(np.float32), names
+
+
 # ================================================================ 一覧
 GROUPS = {'A': group_A, 'B1': group_B1, 'B2': group_B2, 'B3': group_B3, 'B4': group_B4, 'B6': group_B6, 'B7': group_B7,
           'B8': group_B8, 'B9': group_B9, 'B10': group_B10, 'B11': group_B11, 'B12': group_B12, 'L': group_L,
           'C1': group_C1, 'C2t': group_C2t, 'C2c': group_C2c, 'C3': group_C3, 'C3top': group_C3top}
 GROUPS.update({g: _left_group(b) for g, b in LEFT_BASE.items()})
 GROUPS['HH'] = group_HH
+GROUPS['HD'] = group_HD
+GROUPS['MO'] = group_MO
 LEFT_GROUPS = set(LEFT_BASE) | {'HH'}
 # B5（位置のガウス分布）は学習データで作るので seg_data.Featurizer が足す（B4 が必要）
-MODEL_FILES = {'B9': ['char_window'], 'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
+MODEL_FILES = {'B9': ['char_window'], 'MO': ['char_window'], 'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
                'C3': ['char_static', 'char_dynamic', 'char_unified', 'char_window'],
                'C3top': ['char_static', 'char_dynamic', 'char_unified', 'char_window']}
 

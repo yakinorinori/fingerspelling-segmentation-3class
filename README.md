@@ -214,3 +214,22 @@ python train_fs.py --show               # 学習に使うフォルダ・正解�
   学習なしの「左手＋指文字らしさ」も同じ映像で並べる（baseline_lh）。評価には自分で付けた映像だけを使う
 - P に使う3クラスのモデルは config.json の `fs_seg_model`（既定 c9_B_M）
 - 結果は `results/fs_<日時>/summary.csv`・`per_video.csv`
+
+### 指文字検出のモデルを比べる（基本＋1つずつ足す＋全部）
+
+`python train_fs.py`（既定 `--conditions suite`）で次の 13 個を学習して `models/fs/` に保存する。
+
+| 条件 | 入れるもの |
+|---|---|
+| k_P / k_C1 / k_C2t / k_C2c / k_C3 | 確信度だけ（3クラス / 手型7クラスSVM / 動き Transformer / 動き 1D-CNN / 単体指文字の3モデル） |
+| k_all | 確信度だけ 全部 |
+| x_base | 特徴量だけ：右手（B1〜B7）・動きの形（B8〜B12）・左手（L）・左手の21点と左腕（LB）・両手の関係（HH）・頭の向き（HD）・口の動き（MO） |
+| x_P / x_C1 / x_C2t / x_C2c / x_C3 | 特徴量 ＋ その確信度 |
+| x_all | 特徴量 ＋ 確信度 全部 |
+
+- HD 頭の向き（Pose の鼻・目・耳）：左右・上下・傾き・頭の動きの速さ・肩からの高さ
+- MO 口の動き（Face Mesh の口の周りの点。初めて使うときに顔のために骨格を取り直す `cache/landmarks_face/`）：口の開き・幅・開き方の速さ・
+  窓の中の開き方のばらつきと開け閉めの回数（指文字の単語を口で言いながら表すことが多い）。mediapipe に mp.solutions が無いときは config.json の `face_task`（face_landmarker.task）
+- 速くした写し：ゆっくり表した単語の動画（その動画の文字区間の長さの中央値が、単語の動画すべての中央値より長いもの）だけ、
+  フレームを間引いて速い動画（すべての下から1/4の値）の速さにそろえた写しを学習に足す（`--no-speed` でやめる）
+- 実験記録アプリの /sentence では、⚙設定で比べる指文字モデルを選ぶ（条件 `s_fsmodel3class@<モデル>`）

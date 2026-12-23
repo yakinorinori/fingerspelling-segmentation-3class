@@ -210,6 +210,71 @@ def load_left(video, cfg, refresh=False):
     return raw
 
 
+# ---------------------------------------------------------------- 顔（口の動き。Face Mesh の一部の点だけ保存する）
+# 内側の唇の上下 13・14、口の端 78・308、外側の唇の上下 0・17、口の端（外）61・291、額 10・あご 152、頬 234・454、鼻先 1、目尻 33・263
+FACE_IDX = [13, 14, 78, 308, 0, 17, 61, 291, 10, 152, 234, 454, 1, 33, 263]
+
+
+def extract_face(video, cfg):
+    """→ (T, len(FACE_IDX), 3) 正規化座標（顔が取れないフレームは NaN）"""
+    import mediapipe as mp
+    cap = cv2.VideoCapture(str(video))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    flip = bool(cfg.get('flip'))
+    task = cfg.get('face_task') or ''
+    if task or not hasattr(mp, 'solutions'):
+        if not task:
+            raise RuntimeError('この mediapipe には mp.solutions がありません。config.json に face_task（face_landmarker.task）を書いてください')
+        from mediapipe.tasks.python import BaseOptions, vision
+        det = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(Path(task).expanduser())), running_mode=vision.RunningMode.VIDEO))
+    else:
+        det = mp.solutions.face_mesh.FaceMesh(static_image_mode=False, max_num_faces=1, refine_landmarks=False,
+                                              min_detection_confidence=0.5, min_tracking_confidence=0.5)
+    out, t = [], 0
+    nan = np.full((len(FACE_IDX), 3), np.nan)
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if flip:
+                frame = cv2.flip(frame, 1)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            if task or not hasattr(mp, 'solutions'):
+                r = det.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)),
+                                         int(round(t * 1000.0 / fps)))
+                lm = r.face_landmarks[0] if r.face_landmarks else None
+            else:
+                r = det.process(rgb)
+                lm = r.multi_face_landmarks[0].landmark if r.multi_face_landmarks else None
+            out.append([[lm[i].x, lm[i].y, lm[i].z] for i in FACE_IDX] if lm else nan)
+            t += 1
+    finally:
+        det.close()
+        cap.release()
+    return np.asarray(out, np.float32).reshape(-1, len(FACE_IDX), 3)
+
+
+def load_face(video, cfg, raw=None, refresh=False):
+    """raw（load か load_left の結果）に face（口の周りの点）を足して返す。cache/landmarks_face/ に保存"""
+    raw = raw if raw is not None else load(video, cfg, refresh)
+    if 'face' in raw:
+        return raw
+    path = CACHE_DIR / 'landmarks_face' / f'{video_key(video, cfg)}.npz'
+    if path.exists() and not refresh:
+        face = np.load(path)['face']
+    else:
+        face = extract_face(video, cfg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(path, face=face)
+    T = len(raw['lm'])
+    if len(face) < T:
+        face = np.concatenate([face, np.full((T - len(face), len(FACE_IDX), 3), np.nan, np.float32)])
+    raw['face'] = face[:T]
+    return raw
+
+
 def index_videos(dirs):
     """
     {正規化した動画名: パス}（サブフォルダも。*_labeled は元のコードの出力なので除く）

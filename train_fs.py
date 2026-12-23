@@ -157,7 +157,8 @@ def augment(Xs, ys, sents, feat, reps, groups, seed=0):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--conditions', default=','.join(F.FS_CONDITIONS))
+    ap.add_argument('--conditions', default='suite', help='suite（既定）＝基本＋1つずつ足す＋全部 の組み合わせ（k_*・x_*）。カンマ区切りで指定も')
+    ap.add_argument('--no-speed', action='store_true', help='ゆっくりな単語を速くした写しを足さない')
     ap.add_argument('--folds', type=int, default=0, help='0（既定）＝交差検証をしないで全部学習に使う。2以上で交差検証')
     ap.add_argument('--epochs', type=int, default=20)
     ap.add_argument('--no-auto', action='store_true', help='自動で「指文字なし」にした映像を学習に使わない')
@@ -170,7 +171,10 @@ def main():
         show(cfg, not args.no_auto)
         return
     seg_cond = F.seg_model_for_p(cfg)
-    conds = [c.strip() for c in args.conditions.split(',') if c.strip()]
+    conds = F.SUITE if args.conditions == 'suite' else [c.strip() for c in args.conditions.split(',') if c.strip()]
+    unknown = [c for c in conds if c not in F.FS_CONDITIONS]
+    if unknown:
+        raise SystemExit(f'知らない条件: {unknown}（{list(F.FS_CONDITIONS)}）')
     print(f'3クラスのモデル（P と仮の正解に使う）: {seg_cond}')
 
     sent = F.sentence_items(cfg, include_auto=not args.no_auto)
@@ -202,6 +206,8 @@ def main():
         S_ = F.attach_feats([dict(s) for s in sent], cfg, groups, seg_cond)
         W_ = F.attach_feats([dict(w) for w in words], cfg, groups, seg_cond)
         E_ = F.attach_feats([dict(e) for e in extra], cfg, groups, seg_cond)
+        if not args.no_speed:
+            E_ = E_ + F.speed_augment(W_, cfg, groups, seg_cond)
         name_to_fold = {sent[i]['name']: f for i, f in fold_of.items()}
         rows = []
         for f in range(args.folds if args.folds >= 2 else 0):

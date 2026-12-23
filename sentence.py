@@ -300,6 +300,24 @@ def result_path(cond, model, video):
 
 
 _SEG_CACHE = {}
+
+
+def fs_models():
+    """学習済みの 指文字／それ以外 のモデル [{key, title}]"""
+    try:
+        import fs_model as FM
+        return [{'key': c, 'title': FM.FS_CONDITIONS.get(c, {}).get('title', c)} for c in FM.fs_available()]
+    except Exception:
+        return []
+
+
+def cond_title(cond):
+    base, _, fs = cond.partition('@')
+    t = CONDITIONS[base]
+    if fs:
+        import fs_model as FM
+        t += f'（{FM.FS_CONDITIONS.get(fs, {}).get("title", fs)}）'
+    return t
 VERSION = 2          # 結果の作り方を変えたら上げる（前の結果は作り直す）。2：見つけた部分の前後を広げる
 
 
@@ -331,9 +349,10 @@ def run(video, cond, model=None, cfg=None, force=False):
     mp = seg_model.model_path(model)
     rp = result_path(cond, model, video)
     newest = max(mp.stat().st_mtime, video.stat().st_mtime)
-    if cond == 's_fsmodel3class':                                  # 指文字モデルを学習し直したら作り直す
+    base_cond, _, fs_cond = cond.partition('@')                   # s_fsmodel3class@<指文字モデルの条件>
+    if base_cond == 's_fsmodel3class':                             # 指文字モデルを学習し直したら作り直す
         import fs_model as FM
-        fm = FM.default_fs()
+        fm = fs_cond or FM.default_fs()
         if fm is None:
             raise RuntimeError('指文字／それ以外のモデルがありません（python train_fs.py で学習してください）')
         newest = max(newest, FM.fs_model_path(fm).stat().st_mtime)
@@ -347,15 +366,15 @@ def run(video, cond, model=None, cfg=None, force=False):
         _SEG_CACHE[key] = seg_model.segment_video(video, model, cfg)
     r = _SEG_CACHE[key]                                            # 文章全体の3クラスの確率と、全体を切った結果
     probs = np.asarray(r['probs'])
-    out = {'version': VERSION, 'video': str(video), 'condition': cond, 'title': CONDITIONS[cond], 'model': model,
+    out = {'version': VERSION, 'video': str(video), 'condition': cond, 'title': cond_title(cond), 'model': model,
            'model_title': seg_model.title_of(model), 'frames': r['frames'], 'fps': r['fps'],
            'letter_prob': np.round(probs[:, 1] + probs[:, 2], 3).tolist() if len(probs) else []}
     if cond == 's_3class':
         segs = r['segments']
         regions = []
-    elif cond == 's_fsmodel3class':
+    elif base_cond == 's_fsmodel3class':
         import fs_model as FM
-        prob, is_fs, info = FM.detect(video, cfg=cfg)
+        prob, is_fs, info = FM.detect(video, fs_cond or None, cfg=cfg)
         pack = seg_model.load(model)
         found = D.runs(is_fs) if len(is_fs) else []
         margin = margin_of(pack, cfg)
@@ -457,7 +476,7 @@ def main():
     args = ap.parse_args()
     if args.list_models:
         print(json.dumps({'models': [{'key': c, 'title': seg_model.title_of(c)} for c in seg_model.available()],
-                          'conditions': CONDITIONS}, ensure_ascii=False))
+                          'conditions': CONDITIONS, 'fs_models': fs_models()}, ensure_ascii=False))
         return
     cfg = config.load(args.config)
     videos = [Path(v) for v in args.videos]
@@ -479,7 +498,7 @@ def main():
                 try:
                     r = item['runs'][k] = run(v, c, m, cfg, args.force)
                     rec = r.get('recognized') or {}
-                    print(f'{v.name} [{CONDITIONS[c]} / {m}] 部分 {len(r["regions"])} / 文字 {len(r["segments"])} / 統一 '
+                    print(f'{v.name} [{cond_title(c)} / {m}] 部分 {len(r["regions"])} / 文字 {len(r["segments"])} / 統一 '
                           + ''.join(x[0] for x in rec.get('unified', [])), file=log)
                 except Exception as e:                              # 1本の失敗で止めない
                     item['errors'][k] = f'{type(e).__name__}: {e}'

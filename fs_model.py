@@ -47,6 +47,20 @@ FS_CONDITIONS = {
     'f2_BMLP': {'groups': B + M + ['L', 'P'], 'title': 'F2 F1＋3クラスの確信度'},
     'f3_BMLP_LH': {'groups': B + M + ['L', 'P'] + LH, 'title': 'F3 F2＋左手の21点・左腕・両手の関係'},
 }
+# 比べるための組み合わせ（基本＋1つずつ足す＋全部）
+#   k_*  確信度だけ（P 3クラス / C1 手型7クラスSVM / C2t 動き Transformer / C2c 動き 1D-CNN / C3 単体指文字の3モデル / all 全部）
+#   x_*  特徴量（右手・動きの形・左手・左手の21点・左腕・両手の関係・頭の向き・口の動き）＋ その確信度
+CONF = {'P': ['P'], 'C1': ['C1'], 'C2t': ['C2t'], 'C2c': ['C2c'], 'C3': ['C3']}
+CONF_TITLE = {'P': '3クラス', 'C1': '手型SVM', 'C2t': '動き Transformer', 'C2c': '動き 1D-CNN', 'C3': '単体指文字の3モデル'}
+BASE = B + M + ['L'] + LH + ['HD', 'MO']
+for _k, _g in CONF.items():
+    FS_CONDITIONS[f'k_{_k}'] = {'groups': _g, 'title': f'確信度だけ：{CONF_TITLE[_k]}'}
+FS_CONDITIONS['k_all'] = {'groups': sum(CONF.values(), []), 'title': '確信度だけ：全部'}
+FS_CONDITIONS['x_base'] = {'groups': BASE, 'title': '特徴量だけ（右手・左手・両手・頭・口）'}
+for _k, _g in CONF.items():
+    FS_CONDITIONS[f'x_{_k}'] = {'groups': BASE + _g, 'title': f'特徴量＋{CONF_TITLE[_k]}'}
+FS_CONDITIONS['x_all'] = {'groups': BASE + sum(CONF.values(), []), 'title': '特徴量＋確信度 全部'}
+SUITE = [c for c in FS_CONDITIONS if c.startswith(('k_', 'x_'))]
 FS_DIR = config.MODEL_DIR / 'fs'
 EPS = 1e-9
 
@@ -120,8 +134,16 @@ def p_features(video, cfg, seg_cond):
     return X, names
 
 
-def video_feats(video, cfg, groups, seg_cond=None, refresh=False):
+def load_raw(video, cfg, groups, refresh=False):
+    """骨格（左手・顔が要る条件ではそれも足す）"""
     raw = LM.load_left(video, cfg, refresh=refresh) if set(groups) & SF.LEFT_GROUPS else LM.load(video, cfg, refresh=refresh)
+    if 'MO' in groups:
+        raw = LM.load_face(video, cfg, raw, refresh=refresh)
+    return raw
+
+
+def video_feats(video, cfg, groups, seg_cond=None, refresh=False):
+    raw = load_raw(video, cfg, groups, refresh)
     feats = SF.compute(raw, cfg, compute_groups([g for g in groups if g != 'P']), key=LM.video_key(video, cfg), refresh=refresh)
     if 'P' in groups:
         feats['P'] = p_features(video, cfg, seg_cond or seg_model_for_p(cfg))
@@ -333,6 +355,50 @@ def blank_left(item):
                     X[:, j] = 0
         feats[g] = (X, n)
     return {**item, 'feats': feats}
+
+
+def speed_augment(words, cfg, groups, seg_cond, log=print):
+    """
+    ゆっくり表した単語の動画だけを速くした写しを作る（フレームを間引く）。
+      その動画の文字区間の長さの中央値 m を、単語の動画すべての m の分布と比べ、中央値より長い（ゆっくり）動画だけを使う。
+      間引く割合 ＝ m ÷（すべての m の下から 1/4 の値）。速い動画の速さにそろえる（決め打ちの倍率は使わない）
+    """
+    meds = {}
+    for it in words:
+        segs = letter_segments(it.get('labels3', np.zeros(0)))
+        if segs:
+            meds[it['name']] = float(np.median([b - a for a, b in segs]))
+    if len(meds) < 4:
+        return []
+    vals = np.array(list(meds.values()))
+    q50, q25 = np.median(vals), np.quantile(vals, 0.25)
+    out = []
+    for it in words:
+        m = meds.get(it['name'])
+        if m is None or m <= q50 or q25 <= 0:
+            continue
+        f = m / q25
+        T = len(it['y'])
+        idx = np.unique(np.round(np.arange(0, T, f)).astype(int))
+        idx = idx[idx < T]
+        if len(idx) < 4:
+            continue
+        try:
+            raw = load_raw(it['path'], cfg, groups)
+            sub = {k: (v[idx] if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) >= T else v) for k, v in raw.items()}
+            key = f'{LM.video_key(it["path"], cfg)}-x{f:.3f}'
+            feats = SF.compute(sub, cfg, compute_groups([g for g in groups if g != 'P']), key=key)
+            if 'P' in groups:
+                P, n = it['feats']['P']
+                feats['P'] = (P[idx[idx < len(P)]], n)
+            L = min(len(X) for X, _ in feats.values())
+            y = it['y'][idx][:L]
+            out.append({'name': f'{it["name"]}@x{f:.2f}', 'path': it['path'], 'kind': 'word_aug', 'y': y,
+                        'labels': np.where(y == 1, 1, 0), 'feats': {g: (X[:L], n) for g, (X, n) in feats.items()}})
+        except Exception as e:
+            log(f'  ✗ 速くした写し {it["name"]}: {e}')
+    log(f'  ゆっくりな単語 {len(out)} 本を速くした写しを足しました（文字の長さの中央値 {q50:.0f} → {q25:.0f} フレームにそろえる）')
+    return out
 
 
 def attach_feats(items, cfg, groups, seg_cond, log=print):
