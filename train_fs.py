@@ -166,10 +166,11 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(0)
     manual = [i for i, s in enumerate(sent) if not s['auto']]
-    fold_of = {i: k % args.folds for k, i in enumerate(rng.permutation(manual))}
+    nf = max(1, args.folds)                                           # 0＝交差検証なし（組に分けない）
+    fold_of = {i: k % nf for k, i in enumerate(rng.permutation(manual))}
     auto_idx = [i for i, s in enumerate(sent) if s['auto']]
     for k, i in enumerate(rng.permutation(auto_idx)):
-        fold_of[i] = k % args.folds                                   # 自動の映像も組に分ける（学習の量をそろえる）
+        fold_of[i] = k % nf                                   # 自動の映像も組に分ける（学習の量をそろえる）
 
     summary, per_video = [], []
     base_rows = []
