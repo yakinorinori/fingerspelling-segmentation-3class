@@ -13,6 +13,8 @@
 
 特徴量の条件
   f1_BML   右手（B1〜B7）＋動きの形（B8〜B12）＋左手（L）
+  f3_BMLP_LH f2 ＋ 左手の21点から右手と同じ特徴量（手の形・指の動き・向き・動きの形）・左腕（LB12）・両手の関係（HH：
+           位置関係・触れているか・左右対称の位置と動き）。左手の骨格が無い動画は取り直す（landmarks.load_left）
   f2_BMLP  f1 ＋ 1文字ずつに切る3クラスのモデルの確信度（P）
            P：遷移・静止・動作の確率、文字の確率、その窓（文字区間の長さの中央値の2倍）の中の平均・ばらつき・文字の始まりの数
               （指文字は短い文字が次々に続くので、窓の中に文字の始まりが多い）
@@ -37,9 +39,11 @@ from seg_data import FrameTransformer, Featurizer, compute_groups, letter_segmen
 
 B = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']
 M = ['B8', 'B9', 'B10', 'B11', 'B12']
+LH = ['LB1', 'LB2', 'LB3', 'LB6', 'LB8', 'LB9', 'LB10', 'LB11', 'LB12', 'HH']     # 左手（右手と同じ特徴量）・左腕・両手の関係
 FS_CONDITIONS = {
     'f1_BML': {'groups': B + M + ['L'], 'title': 'F1 右手＋動きの形＋左手'},
     'f2_BMLP': {'groups': B + M + ['L', 'P'], 'title': 'F2 F1＋3クラスの確信度'},
+    'f3_BMLP_LH': {'groups': B + M + ['L', 'P'] + LH, 'title': 'F3 F2＋左手の21点・左腕・両手の関係'},
 }
 FS_DIR = config.MODEL_DIR / 'fs'
 EPS = 1e-9
@@ -55,7 +59,7 @@ def fs_available():
 
 def default_fs():
     av = fs_available()
-    for c in ('f2_BMLP', 'f1_BML'):
+    for c in ('f3_BMLP_LH', 'f2_BMLP', 'f1_BML'):
         if c in av:
             return c
     return av[0] if av else None
@@ -115,7 +119,7 @@ def p_features(video, cfg, seg_cond):
 
 
 def video_feats(video, cfg, groups, seg_cond=None, refresh=False):
-    raw = LM.load(video, cfg, refresh=refresh)
+    raw = LM.load_left(video, cfg, refresh=refresh) if set(groups) & SF.LEFT_GROUPS else LM.load(video, cfg, refresh=refresh)
     feats = SF.compute(raw, cfg, compute_groups([g for g in groups if g != 'P']), key=LM.video_key(video, cfg), refresh=refresh)
     if 'P' in groups:
         feats['P'] = p_features(video, cfg, seg_cond or seg_model_for_p(cfg))
@@ -279,6 +283,23 @@ def extra_items(cfg, seg_cond, log=print):
         y[r['segments'][0][0]:r['segments'][-1][1]] = 1
         out.append({'name': str(p), 'path': p, 'y': y, 'kind': 'extra', 'source': kind})
     return out
+
+
+def blank_left(item):
+    """
+    左手の特徴量を「左手が見えない」状態にした写し（学習で使う）。
+    単体指文字の動画などは左手が映っていないことが多く、「左手が無い＝指文字」と覚えないように、
+    文章映像の一部も左手が無い状態にして学習する
+    """
+    feats = {}
+    for g, (X, n) in item['feats'].items():
+        if g in SF.LEFT_GROUPS:
+            X = np.full_like(X, np.nan)
+            for j, name in enumerate(n):
+                if name.endswith('_seen'):
+                    X[:, j] = 0
+        feats[g] = (X, n)
+    return {**item, 'feats': feats}
 
 
 def attach_feats(items, cfg, groups, seg_cond, log=print):

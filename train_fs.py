@@ -15,7 +15,7 @@
 最後に、すべての文章映像で学習し直したモデルを models/fs/<条件>.pt に保存する（sentence.py の条件 s_fsmodel3class が使う）
 
 使い方
-  python train_fs.py                         # f1_BML と f2_BMLP
+  python train_fs.py                         # f1_BML・f2_BMLP・f3_BMLP_LH
   python train_fs.py --conditions f2_BMLP --folds 5 --epochs 20
   python train_fs.py --no-auto               # 自動で「指文字なし」にした映像を学習に使わない
 """
@@ -133,6 +133,21 @@ def show(cfg, include_auto=True):
         print(f'  {d.get("path") if isinstance(d, dict) else d}')
 
 
+def augment(Xs, ys, sents, feat, reps, groups, seed=0):
+    """
+    文章映像を reps 回ぶん学習に入れる（長くて本数が少ないので多めに見る）。
+    左手の特徴量を使う条件では、足した分の約3割を「左手が見えない」状態にする（左手が無い＝指文字 と覚えないように）
+    """
+    rng = np.random.default_rng(seed)
+    use_left = bool(set(groups) & SF.LEFT_GROUPS)
+    for _ in range(reps - 1):
+        for s in sents:
+            it = F.blank_left(s) if use_left and rng.random() < 0.3 else s
+            Xs.append(feat.transform(it))
+            ys.append(s['y'])
+    return Xs, ys
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--conditions', default=','.join(F.FS_CONDITIONS))
@@ -190,10 +205,8 @@ def main():
             items = train_s + W_ + E_
             reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(train_s))))   # 文章映像（長い）を多めに見る
             feat = F.FSFeaturizer(groups).fit(items)
-            Xs = [feat.transform(it) for it in items]
-            ys = [it['y'] for it in items]
-            Xs += [feat.transform(s) for s in train_s] * (reps - 1)
-            ys += [s['y'] for s in train_s] * (reps - 1)
+            Xs, ys = [feat.transform(it) for it in items], [it['y'] for it in items]
+            Xs, ys = augment(Xs, ys, train_s, feat, reps, groups)
             print(f'  組 {f + 1}/{args.folds}: 学習 文章 {len(train_s)}×{reps} ＋ 単語など {len(W_ + E_)} / 評価 文章 {len(test)}')
             net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
             params = F.hmm_params(items)
@@ -221,8 +234,8 @@ def main():
             items = S_ + W_ + E_
             reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(S_))))
             feat = F.FSFeaturizer(groups).fit(items)
-            Xs = [feat.transform(it) for it in items] + [feat.transform(s) for s in S_] * (reps - 1)
-            ys = [it['y'] for it in items] + [s['y'] for s in S_] * (reps - 1)
+            Xs, ys = [feat.transform(it) for it in items], [it['y'] for it in items]
+            Xs, ys = augment(Xs, ys, S_, feat, reps, groups)
             print(f'  学習 文章 {len(S_)}×{reps} ＋ 単語など {len(W_ + E_)}（すべて学習に使う。検証は 手話指文字動画実験001 を動画で見て行う）')
             net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
             params = F.hmm_params(items)

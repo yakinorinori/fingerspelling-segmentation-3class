@@ -752,10 +752,107 @@ def group_L(raw, cfg, ctx):
     return X.astype(np.float32), names
 
 
+# ================================================================ LB* 左手（右手と同じ特徴量を、左右を反転した左手で作る）と HH 両手の関係
+# 左手の骨格（raw の lm_left・world_left。landmarks.load_left で取る）を左右に反転し、Pose も左右を入れ替えると、
+# 左手が「右手」として見えるので、右手の特徴量の関数をそのまま使える（列名の頭に lh_ を付ける）。
+#   LB1 手の形 / LB2 指の動き / LB3 手の向き / LB6 手全体の動き / LB8 移動の向きの変化 / LB9 動きのまっすぐさ /
+#   LB10 手首の速さと指の形の変化の比 / LB11 手の向きを基準にした移動の向き / LB12 左腕の動き（Pose だけ）
+# 左手が見えないフレームは NaN（学習では平均＝0 になる）
+POSE_SWAP = [0, 4, 5, 6, 1, 2, 3, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17, 20, 19, 22, 21, 24, 23, 26, 25,
+             28, 27, 30, 29, 32, 31]
+LEFT_BASE = {'LB1': 'B1', 'LB2': 'B2', 'LB3': 'B3', 'LB6': 'B6', 'LB8': 'B8', 'LB9': 'B9', 'LB10': 'B10', 'LB11': 'B11',
+             'LB12': 'B12'}
+
+
+def mirror_left(raw):
+    """左手を左右反転して「右手」にした raw（Pose も左右反転して左右の番号を入れ替える）"""
+    T = len(raw['lm'])
+    lm = np.asarray(raw.get('lm_left', np.full((T, 21, 3), np.nan)), np.float32).copy()
+    wd = np.asarray(raw.get('world_left', np.full((T, 21, 3), np.nan)), np.float32).copy()
+    lm[..., 0] = 1.0 - lm[..., 0]
+    wd[..., 0] = -wd[..., 0]
+    pose = np.asarray(raw['pose'], np.float32)[:, POSE_SWAP].copy()
+    pose[..., 0] = 1.0 - pose[..., 0]
+    return {**{k: v for k, v in raw.items() if k not in ('lm', 'world', 'pose', 'lm_left', 'world_left')},
+            'lm': lm, 'world': wd, 'pose': pose}
+
+
+def _left_group(base):
+    def f(raw, cfg, ctx):
+        if '_mirror' not in ctx:
+            ctx['_mirror'], ctx['_lctx'] = mirror_left(raw), {}
+        X, names = GROUPS[base](ctx['_mirror'], cfg, ctx['_lctx'])
+        return X, [f'lh_{n}' for n in names]
+    f.base = base
+    return f
+
+
+def group_HH(raw, cfg, ctx):
+    """
+    両手の関係（肩幅単位、画像の座標）10
+      rel_x, rel_y      左手首 − 右手首（体の外側・上を正にそろえる）
+      center_dist       両手の中心（手首と中指の付け根の中点）の距離
+      touch             片方の手の21点ともう片方の手の21点のいちばん近い距離 ÷ 手の大きさ（触れていると 0 に近い）
+      sym_x, sym_y      左右対称のずれ（体の中心から見た横の位置の和・高さの差。対称なら 0）
+      move_same, move_mirror 両手の動きが同じ向き / 左右対称の向き（動きの大きさで重み付け。止まっていれば 0）
+      both_seen, left_seen   両手が見えるか / 左手が見えるか
+    """
+    w, h = raw['width'], raw['height']
+    T = len(raw['lm'])
+    R = np.asarray(raw['lm'], np.float64)[:, :, :2] * [w, h]
+    L = np.asarray(raw.get('lm_left', np.full((T, 21, 3), np.nan)), np.float64)[:, :, :2] * [w, h]
+    pose = np.asarray(raw['pose'], np.float64)
+    P = pose[:, :, :2] * [w, h]
+    flip = bool(cfg.get('flip'))
+    lsh, rsh = (12, 11) if flip else (11, 12)
+    sh_ok = (pose[:, [lsh, rsh], 2] >= LM_VIS).all(1)
+    sw = np.linalg.norm(P[:, lsh] - P[:, rsh], axis=1)
+    sw = np.where(sh_ok & (sw > 0), sw, np.nan)
+    mid = (P[:, lsh] + P[:, rsh]) / 2
+    side = np.sign(P[:, lsh, 0] - P[:, rsh, 0])
+    side = np.where(side == 0, 1, side)
+    rs, ls = np.isfinite(R).all((1, 2)), np.isfinite(L).all((1, 2))
+    both = rs & ls
+    cr, cl = (R[:, 0] + R[:, 9]) / 2, (L[:, 0] + L[:, 9]) / 2
+    rel = (L[:, 0] - R[:, 0]) / sw[:, None]
+    rel_x, rel_y = rel[:, 0] * side, -rel[:, 1]
+    cdist = np.linalg.norm(cr - cl, axis=1) / sw
+    size = (np.linalg.norm(R[:, 0] - R[:, 9], axis=1) + np.linalg.norm(L[:, 0] - L[:, 9], axis=1)) / 2
+    d = np.linalg.norm(R[:, :, None, :] - L[:, None, :, :], axis=-1).reshape(T, -1)
+    touch = np.nanmin(np.where(both[:, None], d, np.inf), axis=1) / np.where(size > 0, size, np.nan)
+    touch[~both] = np.nan
+    xr, xl = (cr[:, 0] - mid[:, 0]) * side, (cl[:, 0] - mid[:, 0]) * side
+    sym_x = (xr + xl) / sw
+    sym_y = (cl[:, 1] - cr[:, 1]) / sw
+    vr, vl = np.full(cr.shape, np.nan), np.full(cl.shape, np.nan)
+    if T > 2:
+        vr[1:-1], vl[1:-1] = (cr[2:] - cr[:-2]) / 2, (cl[2:] - cl[:-2]) / 2
+    sr, sl = np.linalg.norm(vr, axis=1), np.linalg.norm(vl, axis=1)
+
+    def wgt(x):
+        pos = x[np.isfinite(x) & (x > 0)]
+        m = np.median(pos) if len(pos) else np.nan
+        r = x / m if np.isfinite(m) and m > 0 else np.zeros_like(x)
+        return r / (1 + r)
+
+    wb = np.sqrt(wgt(sr) * wgt(sl))
+    ur, ul = vr / (sr[:, None] + 1e-12), vl / (sl[:, None] + 1e-12)
+    same = wb * (ur * ul).sum(1)
+    mirror = wb * (ur * (ul * [-1, 1])).sum(1)
+    X = np.stack([rel_x, rel_y, cdist, touch, sym_x, sym_y, same, mirror, both.astype(float), ls.astype(float)], 1)
+    for j in range(8):                                            # 両手が見えないフレームは両手の関係を NaN
+        X[~both, j] = np.nan
+    return X.astype(np.float32), ['hh_rel_x', 'hh_rel_y', 'hh_center_dist', 'hh_touch', 'hh_sym_x', 'hh_sym_y',
+                                  'hh_move_same', 'hh_move_mirror', 'hh_both_seen', 'hh_left_seen']
+
+
 # ================================================================ 一覧
 GROUPS = {'A': group_A, 'B1': group_B1, 'B2': group_B2, 'B3': group_B3, 'B4': group_B4, 'B6': group_B6, 'B7': group_B7,
           'B8': group_B8, 'B9': group_B9, 'B10': group_B10, 'B11': group_B11, 'B12': group_B12, 'L': group_L,
           'C1': group_C1, 'C2t': group_C2t, 'C2c': group_C2c, 'C3': group_C3, 'C3top': group_C3top}
+GROUPS.update({g: _left_group(b) for g, b in LEFT_BASE.items()})
+GROUPS['HH'] = group_HH
+LEFT_GROUPS = set(LEFT_BASE) | {'HH'}
 # B5（位置のガウス分布）は学習データで作るので seg_data.Featurizer が足す（B4 が必要）
 MODEL_FILES = {'B9': ['char_window'], 'C1': ['handshape_model', 'handshape_scaler'], 'C2t': ['motion_transformer'], 'C2c': ['motion_cnn'],
                'C3': ['char_static', 'char_dynamic', 'char_unified', 'char_window'],
@@ -764,6 +861,9 @@ MODEL_FILES = {'B9': ['char_window'], 'C1': ['handshape_model', 'handshape_scale
 
 def _tag(cfg, group):
     parts = [inspect.getsource(GROUPS[group])]
+    if group in LEFT_BASE:                                        # 左手は右手の関数と反転の関数が変わったら作り直す
+        parts += [inspect.getsource(GROUPS[LEFT_BASE[group]]), inspect.getsource(mirror_left)]
+        group = LEFT_BASE[group]
     for k in MODEL_FILES.get(group, []):
         v = cfg.get(k)
         if isinstance(v, str) and v and Path(v).expanduser().exists():

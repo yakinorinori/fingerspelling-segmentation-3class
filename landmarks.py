@@ -128,7 +128,7 @@ def extract(video, cfg):
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     flip = bool(cfg.get('flip'))
     det = Detector(cfg)
-    lms, worlds, poses = [], [], []
+    lms, worlds, poses, lms_l, worlds_l = [], [], [], [], []
     nan21, nan33 = np.full((21, 3), np.nan), np.full((33, 3), np.nan)
     t = 0
     try:
@@ -143,12 +143,18 @@ def extract(video, cfg):
             k = pick_right(hands, pose, w, h, flip)
             lms.append(hands[k][0] if k is not None else nan21)
             worlds.append(hands[k][1] if k is not None and hands[k][1] is not None else nan21)
+            kl = pick_right(hands, pose, w, h, not flip)          # 左手＝ Pose の左手首に近い手（左右を入れ替えて同じ選び方）
+            if kl is not None and kl == k:
+                kl = None
+            lms_l.append(hands[kl][0] if kl is not None else nan21)
+            worlds_l.append(hands[kl][1] if kl is not None and hands[kl][1] is not None else nan21)
             poses.append(pose if pose is not None else nan33)
     finally:
         det.close()
         cap.release()
     return {'lm': np.asarray(lms, np.float32).reshape(-1, 21, 3), 'world': np.asarray(worlds, np.float32).reshape(-1, 21, 3),
-            'pose': np.asarray(poses, np.float32).reshape(-1, 33, 3), 'width': w, 'height': h, 'fps': float(fps)}
+            'pose': np.asarray(poses, np.float32).reshape(-1, 33, 3), 'width': w, 'height': h, 'fps': float(fps),
+            'lm_left': np.asarray(lms_l, np.float32).reshape(-1, 21, 3), 'world_left': np.asarray(worlds_l, np.float32).reshape(-1, 21, 3)}
 
 
 def file_key(video):
@@ -175,6 +181,32 @@ def load(video, cfg, refresh=False):
     raw = extract(video, cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **raw)
+    return raw
+
+
+def load_left(video, cfg, refresh=False):
+    """
+    右手の骨格（load）に左手の21点（lm_left・world_left）を足して返す。
+    前に保存した骨格には左手が無いので、そのときは左手のために骨格を取り直し、左手だけ cache/landmarks_left/ に保存する
+    （右手の保存はそのまま使うので、3クラスのモデルの結果は変わらない）
+    """
+    raw = load(video, cfg, refresh)
+    if 'lm_left' in raw:
+        return raw
+    path = CACHE_DIR / 'landmarks_left' / f'{video_key(video, cfg)}.npz'
+    if path.exists() and not refresh:
+        d = np.load(path)
+        left = {'lm_left': d['lm_left'], 'world_left': d['world_left']}
+    else:
+        full = extract(video, cfg)
+        left = {'lm_left': full['lm_left'], 'world_left': full['world_left']}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(path, **left)
+    T = len(raw['lm'])
+    for k, v in left.items():                                  # 長さを右手にそろえる
+        if len(v) < T:
+            v = np.concatenate([v, np.full((T - len(v), 21, 3), np.nan, np.float32)])
+        raw[k] = v[:T]
     return raw
 
 
