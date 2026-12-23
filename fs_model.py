@@ -385,7 +385,10 @@ def speed_augment(words, cfg, groups, seg_cond, log=print):
             continue
         try:
             raw = load_raw(it['path'], cfg, groups)
-            sub = {k: (v[idx] if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) >= T else v) for k, v in raw.items()}
+            Tr = len(raw['lm'])
+            idx = idx[idx < Tr]
+            sub = {k: (np.asarray(v)[idx] if hasattr(v, '__len__') and not isinstance(v, (str, dict)) and len(v) == Tr else v)
+                   for k, v in raw.items()}
             key = f'{LM.video_key(it["path"], cfg)}-x{f:.3f}'
             feats = SF.compute(sub, cfg, compute_groups([g for g in groups if g != 'P']), key=key)
             if 'P' in groups:

@@ -200,81 +200,91 @@ def main():
 
     summary, per_video = [], []
     base_rows = []
+    failed = []
     for cond in conds:
-        groups = F.FS_CONDITIONS[cond]['groups']
-        print(f'\n■ {F.FS_CONDITIONS[cond]["title"]}（{cond}）  特徴量を用意しています')
-        S_ = F.attach_feats([dict(s) for s in sent], cfg, groups, seg_cond)
-        W_ = F.attach_feats([dict(w) for w in words], cfg, groups, seg_cond)
-        E_ = F.attach_feats([dict(e) for e in extra], cfg, groups, seg_cond)
-        if not args.no_speed:
-            E_ = E_ + F.speed_augment(W_, cfg, groups, seg_cond)
-        name_to_fold = {sent[i]['name']: f for i, f in fold_of.items()}
-        rows = []
-        for f in range(args.folds if args.folds >= 2 else 0):
-            test = [s for s in S_ if name_to_fold.get(s['name']) == f and not s['auto']]
-            if not test:
-                continue
-            train_s = [s for s in S_ if name_to_fold.get(s['name']) != f]
-            items = train_s + W_ + E_
-            reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(train_s))))   # 文章映像（長い）を多めに見る
-            feat = F.FSFeaturizer(groups).fit(items)
-            Xs, ys = [feat.transform(it) for it in items], [it['y'] for it in items]
-            Xs, ys = augment(Xs, ys, train_s, feat, reps, groups)
-            print(f'  組 {f + 1}/{args.folds}: 学習 文章 {len(train_s)}×{reps} ＋ 単語など {len(W_ + E_)} / 評価 文章 {len(test)}')
-            net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
-            params = F.hmm_params(items)
-            for s in test:
-                prob = predict(net, feat.transform(s))
-                pred = F.decode(prob, params)
-                sc = scores(s['y'], pred)
-                rows.append(sc)
-                per_video.append({'condition': cond, 'video': s['name'], 'fold': f + 1,
-                                  **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in sc.items()}})
-                if cond == conds[0]:                                   # 学習なしの比べる相手（1回だけ）
-                    try:
-                        b = scores(s['y'], baseline(s, cfg, seg_cond))
-                        base_rows.append(b)
-                        per_video.append({'condition': 'baseline_lh', 'video': s['name'], 'fold': f + 1,
-                                          **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in b.items()}})
-                    except Exception as e:
-                        print(f'    学習なしの比較に失敗: {s["name"]}: {e}')
-        t = total(rows) if rows else {}
-        if rows:
-            summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], 'data': '交差検証', **t})
-            print(f'  → 交差検証  F1 {t["frame_f1"]}（適合率 {t["frame_p"]}・再現率 {t["frame_r"]}）'
-                  f'  区間の再現率 {t["word_recall"]}  区間の適合率 {t["region_precision"]}')
-        if not args.no_final:
-            items = S_ + W_ + E_
-            reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(S_))))
-            feat = F.FSFeaturizer(groups).fit(items)
-            Xs, ys = [feat.transform(it) for it in items], [it['y'] for it in items]
-            Xs, ys = augment(Xs, ys, S_, feat, reps, groups)
-            print(f'  学習 文章 {len(S_)}×{reps} ＋ 単語など {len(W_ + E_)}（すべて学習に使う。検証は 手話指文字動画実験001 を動画で見て行う）')
-            net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
-            params = F.hmm_params(items)
-            # 学習が進んでいるかの確認：学習に使った動画でのスコア（実験の結果ではない）
-            for label, its in (('学習データ：自分で区間を付けた文章映像', [x for x in S_ if not x['auto']]),
-                               ('学習データ：自動で指文字なしの文章映像', [x for x in S_ if x['auto']]),
-                               ('学習データ：指文字の単語（3クラスの正解）', W_)):
-                if not its:
+        try:
+            groups = F.FS_CONDITIONS[cond]['groups']
+            print(f'\n■ {F.FS_CONDITIONS[cond]["title"]}（{cond}）  特徴量を用意しています')
+            S_ = F.attach_feats([dict(s) for s in sent], cfg, groups, seg_cond)
+            W_ = F.attach_feats([dict(w) for w in words], cfg, groups, seg_cond)
+            E_ = F.attach_feats([dict(e) for e in extra], cfg, groups, seg_cond)
+            if not args.no_speed:
+                E_ = E_ + F.speed_augment(W_, cfg, groups, seg_cond)
+            name_to_fold = {sent[i]['name']: f for i, f in fold_of.items()}
+            rows = []
+            for f in range(args.folds if args.folds >= 2 else 0):
+                test = [s for s in S_ if name_to_fold.get(s['name']) == f and not s['auto']]
+                if not test:
                     continue
-                rs = []
-                for it in its:
-                    sc = scores(it['y'], F.decode(predict(net, feat.transform(it)), params))
-                    rs.append(sc)
-                    if it['kind'] == 'sentence':
-                        per_video.append({'condition': cond, 'video': it['name'], 'data': label,
-                                          **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in sc.items()}})
-                tt = total(rs)
-                fs_frames = sum(r['n_pred'] for r in rs)
-                summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], 'data': label, **tt,
-                                'pred_fs_frames': fs_frames})
-                print(f'  {label} {len(its)} 本：F1 {tt["frame_f1"]}（適合率 {tt["frame_p"]}・再現率 {tt["frame_r"]}）'
-                      f'  区間の再現率 {tt["word_recall"]}  区間の適合率 {tt["region_precision"]}  指文字と判定したフレーム {fs_frames}')
-            p = F.save(cond, net, feat, params, cfg, seg_cond,
-                       {'sentences': len(S_), 'words': len(W_), 'extra': len(E_), 'epochs': args.epochs, 'cv': t},
-                       train_videos=[x['path'] for x in S_])
-            print(f'  保存: {p}')
+                train_s = [s for s in S_ if name_to_fold.get(s['name']) != f]
+                items = train_s + W_ + E_
+                reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(train_s))))   # 文章映像（長い）を多めに見る
+                feat = F.FSFeaturizer(groups).fit(items)
+                Xs, ys = [feat.transform(it) for it in items], [it['y'] for it in items]
+                Xs, ys = augment(Xs, ys, train_s, feat, reps, groups)
+                print(f'  組 {f + 1}/{args.folds}: 学習 文章 {len(train_s)}×{reps} ＋ 単語など {len(W_ + E_)} / 評価 文章 {len(test)}')
+                net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
+                params = F.hmm_params(items)
+                for s in test:
+                    prob = predict(net, feat.transform(s))
+                    pred = F.decode(prob, params)
+                    sc = scores(s['y'], pred)
+                    rows.append(sc)
+                    per_video.append({'condition': cond, 'video': s['name'], 'fold': f + 1,
+                                      **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in sc.items()}})
+                    if cond == conds[0]:                                   # 学習なしの比べる相手（1回だけ）
+                        try:
+                            b = scores(s['y'], baseline(s, cfg, seg_cond))
+                            base_rows.append(b)
+                            per_video.append({'condition': 'baseline_lh', 'video': s['name'], 'fold': f + 1,
+                                              **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in b.items()}})
+                        except Exception as e:
+                            print(f'    学習なしの比較に失敗: {s["name"]}: {e}')
+            t = total(rows) if rows else {}
+            if rows:
+                summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], 'data': '交差検証', **t})
+                print(f'  → 交差検証  F1 {t["frame_f1"]}（適合率 {t["frame_p"]}・再現率 {t["frame_r"]}）'
+                      f'  区間の再現率 {t["word_recall"]}  区間の適合率 {t["region_precision"]}')
+            if not args.no_final:
+                items = S_ + W_ + E_
+                reps = max(1, math.ceil(len(W_ + E_) / max(1, 2 * len(S_))))
+                feat = F.FSFeaturizer(groups).fit(items)
+                Xs, ys = [feat.transform(it) for it in items], [it['y'] for it in items]
+                Xs, ys = augment(Xs, ys, S_, feat, reps, groups)
+                print(f'  学習 文章 {len(S_)}×{reps} ＋ 単語など {len(W_ + E_)}（すべて学習に使う。検証は 手話指文字動画実験001 を動画で見て行う）')
+                net, _ = train_model(Xs, ys, epochs=args.epochs, n_classes=2, log=print)
+                params = F.hmm_params(items)
+                # 学習が進んでいるかの確認：学習に使った動画でのスコア（実験の結果ではない）
+                for label, its in (('学習データ：自分で区間を付けた文章映像', [x for x in S_ if not x['auto']]),
+                                   ('学習データ：自動で指文字なしの文章映像', [x for x in S_ if x['auto']]),
+                                   ('学習データ：指文字の単語（3クラスの正解）', W_)):
+                    if not its:
+                        continue
+                    rs = []
+                    for it in its:
+                        sc = scores(it['y'], F.decode(predict(net, feat.transform(it)), params))
+                        rs.append(sc)
+                        if it['kind'] == 'sentence':
+                            per_video.append({'condition': cond, 'video': it['name'], 'data': label,
+                                              **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in sc.items()}})
+                    tt = total(rs)
+                    fs_frames = sum(r['n_pred'] for r in rs)
+                    summary.append({'condition': cond, 'title': F.FS_CONDITIONS[cond]['title'], 'data': label, **tt,
+                                    'pred_fs_frames': fs_frames})
+                    print(f'  {label} {len(its)} 本：F1 {tt["frame_f1"]}（適合率 {tt["frame_p"]}・再現率 {tt["frame_r"]}）'
+                          f'  区間の再現率 {tt["word_recall"]}  区間の適合率 {tt["region_precision"]}  指文字と判定したフレーム {fs_frames}')
+                p = F.save(cond, net, feat, params, cfg, seg_cond,
+                           {'sentences': len(S_), 'words': len(W_), 'extra': len(E_), 'epochs': args.epochs, 'cv': t},
+                           train_videos=[x['path'] for x in S_])
+                print(f'  保存: {p}')
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            print(f'  ✗ {cond} は失敗したので次の条件へ進みます: {e}')
+            failed.append(cond)
+    if failed:
+        print(f'\n失敗した条件: {failed}')
+
     if base_rows:
         t = total(base_rows)
         summary.append({'condition': 'baseline_lh', 'title': '学習なし：左手＋指文字らしさ（3状態HMM）', 'data': '交差検証', **t})
