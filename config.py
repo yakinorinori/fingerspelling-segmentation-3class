@@ -58,7 +58,9 @@ def defaults():
     mm = (mo / 'results' / 'models') if mo else None
     cm = (ch / 'results' / 'models') if ch else None
     return {
-        'video_dirs': [str(_find(['Video/単語分割/指文字単語学習']) or HERE.parent / 'Video' / '単語分割' / '指文字単語学習')],
+        # 1番目が指文字単語学習（アノテーションの画面のフォルダの順と同じにする）。高速は速く表した単語
+        'video_dirs': [str(_find(['Video/単語分割/指文字単語学習']) or HERE.parent / 'Video' / '単語分割' / '指文字単語学習')]
+                      + [str(p) for p in (_find([r]) for r in ('Video/単語分割/高速',)) if p],
         'annotation_csv': str(_find(['Fingerspelling-word-division/skeleton/annotation_output/training_data.csv',
                                      'fingerspelling-word-division/skeleton/annotation_output/training_data.csv'], is_dir=False) or ''),
         'eval_dirs': [],

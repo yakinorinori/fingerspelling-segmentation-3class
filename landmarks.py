@@ -223,7 +223,9 @@ def index_videos(dirs):
             continue
         for p in sorted(d.rglob('*')):
             if p.suffix.lower() in VIDEO_EXTS and not p.name.startswith('.') and '_labeled' not in p.stem:
-                out.setdefault(norm(p.relative_to(d).with_suffix('').as_posix()), p)
+                rel = p.relative_to(d).with_suffix('').as_posix()
+                out.setdefault(norm(f'{d.name}/{rel}'), p)       # アノテーションで「呼び名/相対パス」の名前になった動画（高速/が/が_1）
+                out.setdefault(norm(rel), p)
                 out.setdefault(norm(p.stem), p)
     return out
 
