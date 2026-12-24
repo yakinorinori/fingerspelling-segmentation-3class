@@ -337,8 +337,13 @@ def widen(regions, margin, T):
     return out
 
 
-def margin_of(pack, cfg):
-    """広げる幅＝学習データの文字区間の長さの中央値（1文字分。モデルを学習したときの値。決め打ちしない）"""
+def margin_of(pack, cfg, cond=''):
+    """
+    広げる幅＝学習データの文字区間の長さの中央値（1文字分。モデルを学習したときの値。決め打ちしない）。
+    指文字モデル（s_fsmodel3class）は端が削れないので広げない（0）。見つけた部分の中だけを1文字ずつに切る
+    """
+    if cond.partition('@')[0] == 's_fsmodel3class':
+        return 0
     return int((pack.get('cfg') or {}).get('char_window') or cfg.get('char_window') or SF.char_window(cfg))
 
 
@@ -373,7 +378,8 @@ def run(video, cond, model=None, cfg=None, force=False, letters=True):
     if rp.exists() and not force and rp.stat().st_mtime > newest:
         out = json.loads(rp.read_text(encoding='utf-8'))
         stage = out.get('stage', 'letters')                       # stage が無い前の結果は1文字ずつまで切ってある
-        if out.get('version') == VERSION and (stage == 'letters' or not letters):
+        same_margin = base_cond != 's_fsmodel3class' or not out.get('margin')   # 指文字モデルで広げていた前の結果は作り直す
+        if out.get('version') == VERSION and same_margin and (stage == 'letters' or not letters):
             return SG.add_recognition(out, video, cfg, rp) if stage == 'letters' else out
     if not letters:
         return find_regions(video, cond, model, cfg, rp)
@@ -394,7 +400,7 @@ def run(video, cond, model=None, cfg=None, force=False, letters=True):
         prob, is_fs, info = FM.detect(video, fs_cond or None, cfg=cfg)
         pack = seg_model.load(model)
         found = D.runs(is_fs) if len(is_fs) else []
-        margin = margin_of(pack, cfg)
+        margin = margin_of(pack, cfg, cond)
         regions = widen(found, margin, len(is_fs))
         segs = []
         for a, b in regions:
@@ -420,7 +426,7 @@ def run(video, cond, model=None, cfg=None, force=False, letters=True):
             post, is_fs, info = fs_hmm(like)
         pack = seg_model.load(model)
         found = D.runs(is_fs) if len(is_fs) else []
-        margin = margin_of(pack, cfg)
+        margin = margin_of(pack, cfg, cond)
         regions = widen(found, margin, len(is_fs))                 # 前後に1文字分ずつ広げる
         out.update({'regions_found': [[int(a), int(b)] for a, b in found], 'margin': margin})
         segs = []
@@ -469,7 +475,7 @@ def find_regions(video, cond, model, cfg, rp):
         out.update({'likeness': [None if not np.isfinite(v) else round(float(v), 3) for v in like],
                     'fs_prob': np.round(post, 3).tolist(), 'hmm': info, 'gmm_from': gmm_from})
     found = D.runs(is_fs) if len(is_fs) else []
-    margin = margin_of(pack, cfg)
+    margin = margin_of(pack, cfg, cond)
     regions = widen(found, margin, len(is_fs))
     out.update({'frames': T or len(is_fs), 'regions_found': [[int(a), int(b)] for a, b in found], 'margin': margin,
                 'regions': [[int(a), int(b)] for a, b in regions], 'segments': [], 'clips': [], 'recognized': None})
