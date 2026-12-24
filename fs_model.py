@@ -212,8 +212,14 @@ def sentence_dirs(ap):
 
 
 def in_eval_dirs(path, cfg):
+    """
+    検証用のフォルダの映像か。アノテーションでは同じ映像を別の場所（例 sign_scene_movie/手話指文字動画実験001）から
+    開いていることがあるので、フォルダの名前（手話指文字動画実験001）が親にあれば検証用とみなす
+    """
     p = Path(path).expanduser().resolve()
-    return any(Path(d).expanduser().resolve() in p.parents for d in cfg.get('fs_eval_sentence_dirs') or [])
+    ds = [Path(d).expanduser() for d in cfg.get('fs_eval_sentence_dirs') or []]
+    names = {d.name for d in ds}
+    return any(d.resolve() in p.parents for d in ds) or any(q.name in names for q in p.parents)
 
 
 def eval_split(path, cfg):
