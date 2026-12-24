@@ -100,10 +100,13 @@ def show(cfg, include_auto=True):
             if name not in dirs:
                 print(f'  ✗ 呼び名「{name}」の映像 {n} 本：フォルダが分かりません（アノテーションの ⚙設定と合っていない）')
         items = F.sentence_items(cfg, include_auto)
+        held = [i for i in F.all_sentence_items(cfg, include_auto) if i['split'] == 'eval']
         done = [v for v, d in data.items() if d.get('done')]
+        miss = len(done) - len(items) - len(held)
         print(f'  完了 {len(done)} 本 → 学習に使う {len(items)} 本'
               f'（自分で付けた {sum(1 for i in items if not i["auto"])} 本・自動で指文字なし {sum(1 for i in items if i["auto"])} 本）'
-              + (f'　映像が見つからない {len(done) - len(items)} 本' if len(done) > len(items) and include_auto else ''))
+              f'・検証に残す {len(held)} 本'
+              + (f'　映像が見つからない {miss} 本' if miss > 0 and include_auto else ''))
         for name, n in Counter(i['name'].partition('/')[0] for i in items).items():
             print(f'    {name}: {n} 本')
         al = F.all_sentence_items(cfg, include_auto)
