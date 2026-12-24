@@ -342,8 +342,22 @@ def margin_of(pack, cfg):
     return int((pack.get('cfg') or {}).get('char_window') or cfg.get('char_window') or SF.char_window(cfg))
 
 
-def run(video, cond, model=None, cfg=None, force=False):
+def video_meta(video):
+    import cv2
+    cap = cv2.VideoCapture(str(video))
+    T, fps = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), cap.get(cv2.CAP_PROP_FPS) or 30.0
+    cap.release()
+    return T, fps
+
+
+def run(video, cond, model=None, cfg=None, force=False, letters=True):
+    """
+    letters=False：指文字の部分を見つけるだけ（1文字ずつに切る・認識はしない。stage='regions'）。
+    あとで letters=True で呼ぶと、同じ部分を1文字ずつに切って認識する（stage='letters'）
+    """
     video = Path(video)
+    if cond == 's_3class':                                         # 部分を見つけない条件は、いつも1文字ずつに切る
+        letters = True
     cfg = cfg or config.load()
     model = model or default_model()
     mp = seg_model.model_path(model)
@@ -358,8 +372,11 @@ def run(video, cond, model=None, cfg=None, force=False):
         newest = max(newest, FM.fs_model_path(fm).stat().st_mtime)
     if rp.exists() and not force and rp.stat().st_mtime > newest:
         out = json.loads(rp.read_text(encoding='utf-8'))
-        if out.get('version') == VERSION:
-            return SG.add_recognition(out, video, cfg, rp)
+        stage = out.get('stage', 'letters')                       # stage が無い前の結果は1文字ずつまで切ってある
+        if out.get('version') == VERSION and (stage == 'letters' or not letters):
+            return SG.add_recognition(out, video, cfg, rp) if stage == 'letters' else out
+    if not letters:
+        return find_regions(video, cond, model, cfg, rp)
     key = (str(video.resolve()), model, mp.stat().st_mtime)
     if key not in _SEG_CACHE:                                      # 同じ動画・モデルは条件が違っても1回だけ予測する
         _SEG_CACHE.clear()
@@ -414,11 +431,51 @@ def run(video, cond, model=None, cfg=None, force=False):
                     'fs_prob': np.round(post, 3).tolist(), 'hmm': info, 'gmm_from': gmm_from})
     out['regions'] = [[int(a), int(b)] for a, b in regions]
     out['segments'] = [[int(a), int(b)] for a, b in segs]
+    out['stage'] = 'letters'
     clips = SG.cut_clips(video, out['segments'], r['fps'], SG.CLIP_DIR / 'sentence' / cond / model / LM.file_key(video))
     out['clips'] = [str(p) for p in clips]
     rp.parent.mkdir(parents=True, exist_ok=True)
     rp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
     return SG.add_recognition(out, video, cfg, rp)
+
+
+def find_regions(video, cond, model, cfg, rp):
+    """指文字の部分だけを見つける（3クラスで文章全体を予測しないので速い）"""
+    T, fps = video_meta(video)
+    base_cond, _, fs_cond = cond.partition('@')
+    pack = seg_model.load(model)
+    out = {'version': VERSION, 'stage': 'regions', 'video': str(video), 'condition': cond, 'title': cond_title(cond),
+           'model': model, 'model_title': seg_model.title_of(model), 'frames': T, 'fps': fps, 'letter_prob': []}
+    if base_cond == 's_fsmodel3class':
+        import fs_model as FM
+        prob, is_fs, info = FM.detect(video, fs_cond or None, cfg=cfg)
+        out.update({'fs_prob': np.round(prob, 3).tolist(), 'hmm': info})
+    else:
+        gmm, gmm_from = location_gmm(model)
+        raw = LM.load(video, cfg)
+        X, n = SF.compute(raw, cfg, ['B4'], key=LM.video_key(video, cfg))['B4']
+        Z = X[:, [n.index('loc_x'), n.index('loc_y')]]
+        ok = np.isfinite(Z).all(1)
+        like = np.full(len(Z), np.nan)
+        if ok.any():
+            like[ok] = gmm.score_samples(Z[ok])
+        if cond == 's_lh_loc3class':
+            left = left_features(raw, cfg)
+            post, is_fs, info, G = lh_regions(like, left)
+            out['two_hand_prob'] = np.round(G[:, 1], 3).tolist()
+            out['left_height'] = [None if not np.isfinite(v) else round(float(v), 3) for v in left[:, 0]]
+        else:
+            post, is_fs, info = fs_hmm(like)
+        out.update({'likeness': [None if not np.isfinite(v) else round(float(v), 3) for v in like],
+                    'fs_prob': np.round(post, 3).tolist(), 'hmm': info, 'gmm_from': gmm_from})
+    found = D.runs(is_fs) if len(is_fs) else []
+    margin = margin_of(pack, cfg)
+    regions = widen(found, margin, len(is_fs))
+    out.update({'frames': T or len(is_fs), 'regions_found': [[int(a), int(b)] for a, b in found], 'margin': margin,
+                'regions': [[int(a), int(b)] for a, b in regions], 'segments': [], 'clips': [], 'recognized': None})
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
+    return out
 
 
 # ---------------------------------------------------------------- 正解の単語（文章に複数）で自動判定
@@ -471,6 +528,7 @@ def main():
     ap.add_argument('--models', default='', help='比べる3クラスのモデル（カンマ区切り。all＝学習済みのすべて）')
     ap.add_argument('--config', default=None)
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--regions-only', action='store_true', help='指文字の部分を見つけるだけ（1文字ずつに切らない）')
     ap.add_argument('--json', action='store_true', help='結果を JSON で標準出力に出す（ログは標準エラー）')
     ap.add_argument('--list-models', action='store_true')
     args = ap.parse_args()
@@ -496,7 +554,7 @@ def main():
             for c in conds:
                 k = f'{c}|{m}'
                 try:
-                    r = item['runs'][k] = run(v, c, m, cfg, args.force)
+                    r = item['runs'][k] = run(v, c, m, cfg, args.force, letters=not args.regions_only)
                     rec = r.get('recognized') or {}
                     print(f'{v.name} [{cond_title(c)} / {m}] 部分 {len(r["regions"])} / 文字 {len(r["segments"])} / 統一 '
                           + ''.join(x[0] for x in rec.get('unified', [])), file=log)
