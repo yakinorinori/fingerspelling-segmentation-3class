@@ -100,7 +100,19 @@ def show(cfg, include_auto=True):
             if name not in dirs:
                 print(f'  ✗ 呼び名「{name}」の映像 {n} 本：フォルダが分かりません（アノテーションの ⚙設定と合っていない）')
         items = F.sentence_items(cfg, include_auto)
-        held = [i for i in F.all_sentence_items(cfg, include_auto) if i['split'] == 'eval']
+        all_items = F.all_sentence_items(cfg, include_auto)
+        held = [i for i in all_items if i['split'] == 'eval']
+        ev_items = [i for i in all_items if F.in_eval_dirs(i['path'], cfg)]
+        if ev_items:                                             # 検証用のフォルダの映像の 学習／検証 の一覧
+            import csv
+            out = Path(__file__).resolve().parent / 'results' / 'fs_split.csv'
+            out.parent.mkdir(exist_ok=True)
+            with open(out, 'w', encoding='utf-8-sig', newline='') as f:
+                w = csv.writer(f)
+                w.writerow(['split', 'name', 'path', '自動で指文字なし'])
+                for i in sorted(ev_items, key=lambda i: (i['split'] != 'eval', str(i['path']))):
+                    w.writerow(['検証に残す' if i['split'] == 'eval' else '学習に回す', i['name'], i['path'], 'はい' if i['auto'] else ''])
+            print(f'  検証用のフォルダの映像の 学習／検証 の一覧: {out}')
         done = [v for v, d in data.items() if d.get('done')]
         miss = len(done) - len(items) - len(held)
         print(f'  完了 {len(done)} 本 → 学習に使う {len(items)} 本'
